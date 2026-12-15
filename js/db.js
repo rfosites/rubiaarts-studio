@@ -1,0 +1,50 @@
+// Armazenamento local (IndexedDB): personagens, modelos Live2D e vídeos gravados.
+const DB_NAME = 'vtuber-estudio';
+const DB_VER = 2;
+const STORES = ['avatars', 'videos', 'works', 'cells', 'projects', 'media'];
+
+let dbPromise = null;
+
+function open() {
+  if (dbPromise) return dbPromise;
+  dbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, DB_VER);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      for (const s of STORES) if (!db.objectStoreNames.contains(s)) db.createObjectStore(s, { keyPath: 'id' });
+    };
+    req.onsuccess = () => { req.result.onversionchange = () => { req.result.close(); dbPromise = null; }; resolve(req.result); };
+    req.onerror = () => reject(req.error);
+  });
+  return dbPromise;
+}
+
+async function tx(store, mode, fn) {
+  const db = await open();
+  return new Promise((resolve, reject) => {
+    const t = db.transaction(store, mode);
+    const s = t.objectStore(store);
+    let out;
+    const r = fn(s);
+    if (r) r.onsuccess = () => { out = r.result; };
+    t.oncomplete = () => resolve(out);
+    t.onerror = () => reject(t.error);
+    t.onabort = () => reject(t.error);
+  });
+}
+
+export const db = {
+  get: (store, id) => tx(store, 'readonly', (s) => s.get(id)),
+  all: (store) => tx(store, 'readonly', (s) => s.getAll()),
+  put: (store, value) => tx(store, 'readwrite', (s) => s.put(value)),
+  del: (store, id) => tx(store, 'readwrite', (s) => s.delete(id)),
+};
+
+export function uid() {
+  return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+}
+
+// Pede ao navegador para não apagar os dados quando o tablet ficar sem espaço.
+export async function persistStorage() {
+  try { if (navigator.storage?.persist) await navigator.storage.persist(); } catch {}
+}

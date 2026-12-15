@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Estúdio VTuber | RúbiaArts - Studio</title>
+<meta name="description" content="Crie sua personagem e dê vida a ela com a câmera do tablet.">
+<meta name="theme-color" content="#dfeaf0">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<svg hidden>
+  <symbol id="i-cam" viewBox="0 0 24 24"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 11 6-3.5v9l-6-3.5"/></symbol>
+  <symbol id="i-mic" viewBox="0 0 24 24"><rect x="9" y="2.5" width="6" height="12" rx="3"/><path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3"/></symbol>
+  <symbol id="i-photo" viewBox="0 0 24 24"><path d="M4 7h3.5L9 4.5h6L16.500 7H20a1.500 1.500 0 0 1 1.500 1.500v9A1.500 1.500 0 0 1 20 19H4a1.500 1.500 0 0 1-1.500-1.500v-9A1.500 1.500 0 0 1 4 7Z"/><circle cx="12" cy="13" r="3.500"/></symbol>
+  <symbol id="i-full" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5"/></symbol>
+  <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8.500" r="4.500"/><path d="M4 21c.5-4.500 3.500-6.500 8-6.500s7.500 2 8 6.500"/></symbol>
+  <symbol id="i-image" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><circle cx="8.500" cy="9.500" r="1.500"/><path d="m3.500 17 5-4.500 3.500 3 4-4 4.500 4.500"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="m10 8.500 5.500 3.500-5.500 3.500Z"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 7h9M19 7h1M4 17h1M11 17h9"/><circle cx="16" cy="7" r="2.500"/><circle cx="8" cy="17" r="2.500"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+  <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><path d="M12 2v5M12 17v5M2 12h5M17 12h5"/></symbol>
+  <symbol id="i-brush" viewBox="0 0 24 24"><path d="m14 6 4 4L8 20H4v-4ZM14 6l2.500-2.500a1.400 1.400 0 0 1 2 0l2 2a1.400 1.400 0 0 1 0 2L18 10"/></symbol>
+  <symbol id="i-eraser" viewBox="0 0 24 24"><path d="M8.500 20 3 14.500 14 3.500l6.500 6.500-10 10ZM8 9.500l6.500 6.500M8.500 20H21"/></symbol>
+  <symbol id="i-fill" viewBox="0 0 24 24"><path d="m10.500 4 8 8-7.500 7.500-8-8ZM8 1.500l2.500 2.500M3 11.500h15M20.500 15s1.500 2.200 1.500 3.500a1.500 1.500 0 0 1-3 0c0-1.300 1.500-3.500 1.500-3.500Z"/></symbol>
+  <symbol id="i-move" viewBox="0 0 24 24"><path d="M12 2.500v19M2.500 12h19M9 5.500l3-3 3 3M9 18.500l3 3 3-3M5.500 9l-3 3 3 3M18.500 9l3 3-3 3"/></symbol>
+  <symbol id="i-undo" viewBox="0 0 24 24"><path d="M8 4 3.500 8.500 8 13M4 8.500h10a6 6 0 0 1 0 12H8"/></symbol>
+  <symbol id="i-redo" viewBox="0 0 24 24"><path d="m16 4 4.500 4.500L16 13M20 8.500H10a6 6 0 0 0 0 12h6"/></symbol>
+</svg>
+
+<div id="app">
+  <header>
+    <a id="home" href="index.html"><svg viewBox="0 0 24 24"><path d="m3.5 11 8.500-7.500 8.500 7.500M6 9.500V20h12V9.500"/></svg>Início</a><h1><span>RúbiaArts</span> - Studio</h1>
+    <nav aria-label="Painéis">
+      <button data-panel="avatars"><svg><use href="#i-user"/></svg>Personagem</button>
+      <button data-panel="bg"><svg><use href="#i-image"/></svg>Fundo</button>
+      <button data-panel="videos"><svg><use href="#i-film"/></svg>Vídeos</button>
+      <button data-panel="settings"><svg><use href="#i-gear"/></svg>Ajustes</button>
+    </nav>
+  </header>
+
+  <div id="emotions" aria-label="Emoções"></div>
+
+  <main id="stage-area">
+    <div id="stage-box">
+      <canvas id="stage"></canvas>
+      <p id="status" role="status" hidden></p>
+      <p id="timer" hidden></p>
+      <p id="count" hidden></p>
+      <button id="calib" hidden><svg><use href="#i-target"/></svg>Centralizar rosto</button>
+    </div>
+  </main>
+
+  <footer>
+    <button id="b-cam" aria-pressed="false"><svg><use href="#i-cam"/></svg><span>Câmera</span></button>
+    <button id="b-mic" aria-pressed="false"><svg><use href="#i-mic"/></svg><span>Microfone</span><i id="mic-level"></i></button>
+    <button id="b-rec" aria-label="Gravar vídeo"><i></i></button>
+    <button id="b-photo"><svg><use href="#i-photo"/></svg><span>Foto</span></button>
+    <button id="b-clean"><svg><use href="#i-full"/></svg><span>Tela limpa</span></button>
+  </footer>
+
+  <aside id="panel" hidden><div id="panel-head"><h2 id="panel-title"></h2><button id="panel-close" aria-label="Fechar"><svg><use href="#i-close"/></svg></button></div><div id="panel-body"></div></aside>
+</div>
+
+<section id="paint" hidden aria-label="Ateliê de desenho">
+  <div class="p-top">
+    <div id="p-slots"></div>
+    <button id="p-done" class="primary">Pronto</button>
+  </div>
+  <canvas id="p-canvas"></canvas>
+  <div class="p-tools">
+    <div class="group">
+      <button data-tool="brush"><svg><use href="#i-brush"/></svg><span>Lápis</span></button>
+      <button data-tool="eraser"><svg><use href="#i-eraser"/></svg><span>Borracha</span></button>
+      <button data-tool="fill"><svg><use href="#i-fill"/></svg><span>Balde</span></button>
+      <button data-tool="move"><svg><use href="#i-move"/></svg><span>Mover</span></button>
+      <button id="p-undo"><svg><use href="#i-undo"/></svg><span>Desfazer</span></button>
+      <button id="p-redo"><svg><use href="#i-redo"/></svg><span>Refazer</span></button>
+    </div>
+    <div class="group">
+      <label class="p-size"><i id="p-size-dot"></i><span class="sr">Grossura</span><input id="p-size" type="range" min="2" max="70" value="10"></label>
+      <div id="p-colors"></div><input id="p-color" type="color" aria-label="Outra cor">
+    </div>
+    <div class="group text">
+      <button id="p-ghost" aria-pressed="true">Molde</button>
+      <button id="p-mirror" aria-pressed="false">Espelhar</button>
+      <button id="p-import">Trazer imagem</button>
+      <button id="p-clear">Limpar camada</button>
+    </div>
+  </div>
+  <input id="p-file" type="file" accept="image/*" hidden>
+</section>
+
+<dialog id="player"><video controls playsinline></video><div class="row"><button id="v-share" class="primary">Compartilhar</button><button id="v-save">Baixar</button><button id="v-close">Fechar</button></div></dialog>
+<dialog id="welcome">
+  <h2>Sua personagem ganha vida aqui</h2>
+  <p>Toque em <b>Câmera</b> e olhe para o tablet: ela mexe a cabeça, pisca e fala junto com você.</p>
+  <p>A imagem da câmera é usada só dentro do tablet. Ela não é gravada nem enviada para ninguém.</p>
+  <div class="row"><button id="w-cam" class="primary">Ligar a câmera</button><button id="w-skip">Ver primeiro</button></div>
+</dialog>
+<div id="toast" role="status"></div>
+<input id="f-model" type="file" accept=".zip,application/zip" hidden>
+<input id="f-folder" type="file" webkitdirectory hidden>
+<input id="f-photo" type="file" accept="image/*" hidden>
+<script type="module" src="js/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Kemono Studio | RúbiaArts - Studio</title>
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/base.css">
+<style>
+.tabs { display: flex; gap: 6px; overflow-x: auto; padding: 12px 14px; background: var(--ink); scrollbar-width: none; position: sticky; top: 63px; z-index: 4; } .tabs button { flex: none; }
+.guide { display: grid; grid-template-columns: 34px 1fr; gap: 12px; background: var(--ink); color: #fff; border-radius: 18px; padding: 16px 18px; margin-bottom: 22px; } .guide svg { color: var(--yellow); width: 30px; height: 30px; } .guide ul { margin: 6px 0 0; padding-left: 18px; } .guide li { margin: 3px 0; }
+.cols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 18px; } .cut { display: grid; grid-template-columns: 250px 1fr; gap: 16px; margin-bottom: 14px; } .cut .pic, .shot { width: 100%; aspect-ratio: 16/9; object-fit: contain; background: #c9d3da; border: 2px solid var(--line); border-radius: 12px; display: grid; place-items: center; padding: 0; overflow: hidden; } .tall .cut .pic, .tall .shot { aspect-ratio: 9/16; max-height: 300px; } .shot img { width: 100%; height: 100%; object-fit: contain; }
+.cut .g3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; } .cut label.f { margin-top: 8px; font-size: 13px; } .cut .g3 label.f { margin-top: 0; }
+.cast { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 14px; } .board { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; } .steps { display: flex; gap: 4px; margin-top: 10px; } .steps button { flex: 1; padding: 4px 2px; font-size: 12px; min-height: 40px; border-radius: 9px; }
+#tela { width: 100%; max-height: 62dvh; object-fit: contain; background: #000; border: 3px solid var(--line); border-radius: 18px; display: block; } .line { height: 14px; background: #fff; border: 2px solid var(--line); border-radius: 8px; overflow: hidden; margin: 10px 0; } .line i { display: block; height: 100%; width: 0; background: var(--ruby); }
+@media (max-width: 760px) { .cols, .cut { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<input id="f-music" type="file" accept="audio/*" hidden>
+<script type="module" src="js/kemono.js"></script>
+</body>
+</html>

@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Aprender | RúbiaArts - Studio</title>
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/base.css">
+<style>
+.trilha { margin-bottom: 38px; } .trilha h2 { font-size: 25px; } .trilha > p { color: var(--soft); margin: 4px 0 14px; }
+.aulas { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 14px; }
+.aula { padding: 0; flex-direction: column; align-items: stretch; gap: 0; overflow: hidden; text-align: left; } .aula canvas { width: 100%; display: block; background: #fff; } .aula span { padding: 10px 14px; border-top: 2px solid var(--line); flex: 1; } .aula small { display: block; font-weight: 500; color: var(--soft); } .aula.ok span { background: var(--yellow); } .aula.ok small { color: var(--ink); }
+.licao { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 26px; align-items: start; } .licao .fig { width: 100%; border: 3px solid var(--line); border-radius: 18px; position: sticky; top: 76px; background: #fff; } .licao h2 { font-size: 30px; margin-bottom: 14px; } .licao h3 { font-size: 18px; margin: 18px 0 4px; } .licao p { max-width: 60ch; }
+.task { margin-top: 24px; background: #fff; border: 3px solid var(--line); border-radius: 18px; padding: 16px; } .task h3 { margin: 0 0 4px; }
+@media (max-width: 800px) { .licao { grid-template-columns: 1fr; } .licao .fig { position: static; } }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+import { $, el, icon, store, artDay, offline, toast } from './js/ui.js';
+import { TRILHAS, AULAS } from './js/aulas.js';
+import { mountFig } from './js/figs.js';
+const app = $('#app'), done = () => store.get('aulas', []);
+const bar = (t, back) => el('div', { className: 'bar' }, back ? el('button', { onclick: () => nav('') }, icon('left'), 'Aulas') : el('a', { className: 'btn', href: 'index.html' }, icon('home'), 'Início'), el('h1', {}, t), el('span', { className: 'sp' }), el('b', {}, `${done().length} de ${AULAS.length}`));
+function nav(id) { history.pushState(null, '', 'aprender.html' + (id ? '?aula=' + id : '')); show(); scrollTo(0, 0); }
+function show() {
+  const id = new URLSearchParams(location.search).get('aula'), a = AULAS.find((x) => x.id === id), ok = done();
+  if (!a) return app.replaceChildren(bar('Aprender'), el('div', { className: 'wrap' }, TRILHAS.map((t) => el('section', { className: 'trilha' }, el('h2', {}, t.nome), el('p', {}, t.para), el('div', { className: 'aulas' }, t.aulas.map((x) => el('button', { className: 'aula' + (ok.includes(x.id) ? ' ok' : ''), onclick: () => nav(x.id) }, mountFig(x.fig), el('span', {}, x.t, el('small', {}, ok.includes(x.id) ? 'Concluída' : x.min + ' min')))))))));
+  const i = AULAS.indexOf(a), next = AULAS[i + 1], T = a.treino;
+  const finish = () => { if (!done().includes(a.id)) store.set('aulas', [...done(), a.id]); artDay(); next ? nav(next.id) : (nav(''), toast('Você terminou todas as aulas!')); };
+  app.replaceChildren(bar(a.trilha.nome, true), el('div', { className: 'wrap licao' }, mountFig(a.fig), el('div', {}, el('h2', {}, a.t), a.steps.map(([h, p]) => [el('h3', {}, h), el('p', {}, p)]), T && el('div', { className: 'task' }, el('h3', {}, 'Agora é com você'), el('p', {}, T.tarefa), el('div', { className: 'row', css: 'margin-top:12px' }, el('a', { className: 'btn primary', href: T.vt ? 'arte.html?novo=vtuber' : 'arte.html?treino=' + a.id }, icon('brush'), T.anim ? 'Treinar com guia animado' : 'Treinar com guia'))), a.id === 'producao' && el('div', { className: 'row', css: 'margin-top:20px' }, el('a', { className: 'btn primary', href: 'kemono.html' }, icon('film'), 'Abrir o Kemono Studio')), el('div', { className: 'row', css: 'margin-top:20px' }, el('button', { onclick: finish }, icon('check'), next ? 'Concluir e ir para ' + next.t : 'Concluir')))));
+}
+onpopstate = show; show(); offline();
+</script>
+</body>
+</html>
