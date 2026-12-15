@@ -1,5 +1,6 @@
 /* Rig: editor de personagem (malhas, deformadores, parâmetros, expressões, física, teste ao vivo) */
 body.editing { height: 100%; overflow: hidden; overscroll-behavior: none; user-select: none; -webkit-user-select: none; background: #8d949c; }
+body.editing :is(input, textarea, select, dialog) { user-select: text; -webkit-user-select: text; }
 #ed { position: fixed; inset: 0; display: grid; grid-template: "top top top" auto "left area right" minmax(0, 1fr) / auto minmax(0, 1fr) auto; }
 #top { grid-area: top; display: flex; align-items: center; gap: 6px; padding: max(5px, env(safe-area-inset-top)) 8px 5px; background: #fff; border-bottom: 2px solid var(--line); overflow-x: auto; scrollbar-width: none; }
 #top > * { flex: none; } #top button, #top .btn { min-height: 42px; padding: 6px 11px; font-size: 14px; } #top .sp { flex: 1; } #top input { width: 180px; min-height: 40px; border-color: transparent; } #top input:focus { border-color: var(--line); }
