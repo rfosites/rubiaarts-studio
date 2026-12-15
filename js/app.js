@@ -4,6 +4,7 @@ import * as cam from './tracker.js';
 import * as mic from './audio.js';
 import { Character, SLOTS, OPTIONS, COLORS, PRESETS, DEFAULT_CONFIG, NEUTRAL, randomConfig, portrait } from './character.js';
 import { Live2DAvatar, readModelFiles } from './live2d.js';
+import { RigAvatar } from './rig/runtime.js';
 import { SCENES, BG_COLORS, FORMATS, sizeFor, drawBackground, sceneThumb, drawCharacter, burst, drawParticles } from './stage.js';
 import { canRecord, recording, elapsed, prepareRecording, startRecording, stopRecording } from './recorder.js';
 import { openPaint } from './paint.js';
@@ -27,13 +28,14 @@ const isChar = () => avatar?.rec.type === 'char';
 // ---------- personagem ----------
 async function useAvatar(rec, quiet) {
   const ticket = ++loading;
-  const next = rec.type === 'live2d' ? new Live2DAvatar(rec) : new Character(rec);
-  if (rec.type === 'live2d') toast('Abrindo o modelo…', 20000);
+  const next = rec.type === 'live2d' ? new Live2DAvatar(rec) : rec.type === 'rig' ? new RigAvatar(rec) : new Character(rec);
+  if (rec.type !== 'char') toast('Abrindo o modelo…', 20000);
   try { await next.load(); } catch (e) { console.error(e); next.destroy?.(); toast('Não consegui abrir essa personagem. ' + (e.message || ''), 6000); return false; }
   if (ticket !== loading) { next.destroy?.(); return false; }
   avatar?.destroy?.(); avatar = next;
   rec.view ??= { x: 0, y: 0, scale: 1 };
   settings.lastAvatar = rec.id; saveSettings();
+  if (rec.type === 'rig') toast(rec.name + ' está pronta!');
   if (rec.type === 'live2d') {
     toast(rec.name + ' está pronta!');
     if (!rec.thumb) { avatar.update(0.016, { ...NEUTRAL }); avatar.update(0.016, { ...NEUTRAL }); rec.thumb = live2dThumb(); await db.put('avatars', rec); }
@@ -255,10 +257,12 @@ const PANELS = {
       el('div', { className: 'grid' }, ...list.map((r) => pickCard(r.name, r.thumb ? el('img', { src: r.thumb, alt: '' }) : el('div', { className: 'ph' }, '?'), r.id === cur?.id, () => useAvatar(r)))),
       isChar() && el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => { panel = 'edit'; renderPanel(true); } }, 'Editar ' + cur.name)),
       cur?.type === 'live2d' && el('div', { className: 'row' }, el('button', { className: 'danger', onclick: removeAvatar }, 'Apagar ' + cur.name)),
+      cur?.type === 'rig' && el('div', { className: 'row' }, el('a', { className: 'btn primary', href: 'rig.html?id=' + cur.id }, 'Editar ' + cur.name + ' no Rig')),
       el('h3', {}, 'Criar nova'),
       el('div', { className: 'row', css: 'margin-top:0' },
         el('button', { onclick: () => create('Nova personagem', DEFAULT_CONFIG) }, 'Começar do molde'), el('button', { onclick: () => create('Surpresa', randomConfig()) }, 'Sortear'),
         el('button', { onclick: () => create('Meu desenho', DEFAULT_CONFIG, true) }, 'Desenhar do zero')),
+      el('h3', {}, 'Personagem rigada'), el('p', { css: 'margin-top:0' }, 'Monte uma personagem com a sua arte em camadas, com malhas, expressões e física.'), el('div', { className: 'row' }, el('a', { className: 'btn', href: 'rig.html' }, 'Abrir o Rig')),
       el('h3', {}, 'Modelo Live2D'), el('p', { css: 'margin-top:0' }, 'Traga o .zip do modelo (o que tem o arquivo .model3.json dentro).'),
       el('div', { className: 'row' }, el('button', { onclick: () => $('#f-model').click() }, 'Abrir .zip'), el('button', { onclick: () => $('#f-folder').click() }, 'Abrir pasta')),
     ];

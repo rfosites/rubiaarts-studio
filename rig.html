@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>Rig | RúbiaArts - Studio</title>
+<meta name="theme-color" content="#ffffff">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/base.css">
+<link rel="stylesheet" href="css/rig.css">
+</head>
+<body>
+<div id="lib" hidden></div>
+<div id="ed" hidden>
+  <header id="top"></header>
+  <aside id="left"></aside>
+  <main id="area"><canvas id="gl"></canvas><canvas id="ov"></canvas><nav id="tools" aria-label="Ferramentas"></nav><div id="hint" hidden></div><div id="opts" hidden></div></main>
+  <aside id="right"></aside>
+</div>
+<input id="f-art" type="file" accept=".psd,image/png,image/webp,image/*" multiple hidden>
+<input id="f-zip" type="file" accept=".zip,application/zip" hidden>
+<input id="f-audio" type="file" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a,.aac" hidden>
+<script type="module" src="js/rig/app.js"></script>
+</body>
+</html>

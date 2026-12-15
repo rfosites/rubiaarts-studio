@@ -1,0 +1,618 @@
+// Rig: editor de personagem no estilo do Live2D Cubism, feito para tablet com S Pen.
+// Modos: Modelar (malhas, deformadores, parâmetros e chaves), Expressões, Física e Testar (câmera e voz).
+import { db, uid, persistStorage } from '../db.js';
+import { $, el, icon, toast, ask, confirmBox, deliver, slug, offline } from '../ui.js';
+import { settings, saveSettings } from '../settings.js';
+import * as cam from '../tracker.js';
+import { Evaluator, addKey, removeKey, keyIndex, findParam, newParam, newWarp, newRot, reparent, canParent, inverseTo, dropParam, remapMeshForms, childrenOf, objectById, clamp, STD_PARAMS, defaultTracking } from './engine.js';
+import { delaunay, locate, nearestVertex } from './mesh.js';
+import { LIBRARY, EASE_NAMES, addExpression, duplicateExpression, deleteExpression } from './expressions.js';
+import { PHYS_PRESETS, addPhysics } from './physics.js';
+import { RigRenderer, fit } from './render.js';
+import { RigRuntime, VoiceReader, SOURCES } from './runtime.js';
+import { autoRig } from './autorig.js';
+import * as S from './store.js';
+
+const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
+let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
+let view = { x: 0, y: 0, k: 1 }, mode = 'model', tool = 'sel', sel = [], vsel = new Set(), active = null, editExp = null, curExp = null;
+let undoL = [], redoL = [], autoKey = true, wireAll = false, solo = false, multi = false, meshSub = 'add', bg = 'grid', needThumb = false;
+const brush = { r: 50, s: 0.7 }, openGroups = new Set(['cabeça', 'olhos', 'boca']);
+const STD = new Set(STD_PARAMS.map((p) => p[0]));
+
+// ---------- utilidades ----------
+const obj = (id) => objectById(M, id);
+const isMesh = (o) => o && !o.type;
+const prim = () => obj(sel[0]);
+const item = (id) => list.find((x) => x.mesh.id === id);
+const P = (id) => findParam(M, id);
+const activeP = () => (active && P(active)) || null;
+const toM = ([x, y]) => [(x - view.x) / view.k, (y - view.y) / view.k];
+const toS = (x, y) => [x * view.k + view.x, y * view.k + view.y];
+const num = (v, d = 2) => (Math.round(v * 10 ** d) / 10 ** d).toString();
+function busy(text) { const b = el('div', { className: 'busy' }, text); document.body.append(b); return { say: (t) => { b.textContent = t; }, done: () => b.remove() }; }
+const field = (label, input) => el('label', { className: 'f' }, label, input);
+function slider(label, v, min, max, step, set, fmt = (x) => num(x)) {
+  const out = el('output', {}, fmt(v)), i = el('input', { type: 'range', min, max, step, value: v, oninput: () => { set(+i.value); out.textContent = fmt(+i.value); }, onchange: () => changed() });
+  return el('label', { className: 'f' }, el('span', { css: 'display:flex;justify-content:space-between' }, label, out), i);
+}
+const select = (opts, v, on) => { const s = el('select', { onchange: () => on(s.value) }, ...opts.map(([k, t]) => el('option', { value: k, selected: k === v }, t))); return s; };
+const paramOpts = (extra = []) => [...extra, ...M.params.map((p) => [p.id, p.name])];
+
+// ---------- biblioteca ----------
+async function showLib() {
+  document.body.classList.remove('editing'); $('#ed').hidden = true; cam.stopCamera(); stopVoice(); const L = $('#lib'); L.hidden = false;
+  history.replaceState(null, '', 'rig.html'); const models = await S.listModels();
+  L.replaceChildren(el('div', { className: 'bar' }, el('a', { className: 'btn', href: 'index.html' }, icon('home'), 'Início'), el('h1', {}, 'Rig')),
+    el('div', { className: 'wrap' }, el('h2', {}, 'Nova personagem'), el('p', { className: 'soft', css: 'margin-top:6px' }, 'Traga a arte separada em camadas: cada camada vira uma peça com malha. Nomes como olho, boca, sobrancelha, franja e cabelo de trás ajudam o rig automático.'),
+      el('div', { className: 'new' },
+        el('button', { className: 'primary', onclick: () => $('#f-art').click() }, 'PSD ou imagens', el('small', { css: 'color:inherit' }, 'Do Clip Studio, Krita, ibisPaint ou Photoshop. PNGs com fundo transparente também.')),
+        el('button', { onclick: fromArte }, 'Do app Arte', el('small', {}, 'Um desenho seu, camada por camada')),
+        el('button', { onclick: () => $('#f-zip').click() }, 'Abrir cópia', el('small', {}, 'Arquivo .zip exportado daqui'))),
+      models.length ? el('h2', {}, 'Suas personagens') : null,
+      el('div', { className: 'works' }, models.map((m) => el('div', { className: 'work card', css: 'padding:0;overflow:hidden' },
+        el('button', { className: 'open', css: 'border:0;border-radius:0', onclick: () => openModel(m.id) }, el('img', { className: 'pic', src: m.thumb || 'icons/icon-192.png', alt: '' }), el('span', { className: 'cap' }, m.name, el('small', {}, `${m.meshes.length} peças, ${m.expressions.length} expressões`))),
+        el('div', { className: 'acts' }, el('button', { onclick: async () => { const c = await S.duplicateModel(m); toast('Cópia criada: ' + c.name); showLib(); } }, 'Copiar'), el('button', { className: 'danger', onclick: async () => { if (await confirmBox('Apagar ' + m.name + '?', 'A personagem e as imagens dela saem do tablet. Não dá para desfazer.')) { await S.deleteModel(m); showLib(); } } }, 'Apagar')))))));
+}
+async function fromArte() {
+  const works = (await db.all('works')).filter((w) => w.type === 'draw').sort((a, b) => b.updated - a.updated);
+  if (!works.length) return toast('Nenhum desenho no app Arte ainda.');
+  const w = await ask('Qual desenho?', (c) => el('div', { className: 'works', css: 'margin-top:12px' }, works.map((x) => el('div', { className: 'work' }, el('button', { className: 'open', onclick: () => c(x) }, el('img', { className: 'pic', src: x.thumb || 'icons/icon-192.png', alt: '' }), el('span', { className: 'cap' }, x.name))))));
+  if (w) importWith((say) => S.fromWork(w, say));
+}
+async function importWith(fn) {
+  const b = busy('Preparando…');
+  try { const { m, media } = await fn(b.say); b.say('Guardando…'); await db.putAll({ media, avatars: [m] }); b.done(); await openModel(m.id); toast(`${m.meshes.length} peças prontas. Experimente o Rig automático no painel da direita.`, 6000); }
+  catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui importar.', 7000); }
+}
+$('#f-art').onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; if (!fs.length) return; const psd = fs.find((f) => /\.psd$/i.test(f.name)); importWith((say) => (psd ? S.fromPsd(psd, say) : S.fromImages(fs, say))); };
+$('#f-zip').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importWith(() => S.importZip(f)); };
+
+// ---------- abrir ----------
+function normalize(m) {
+  m.parts ??= [{ id: 'p-root', name: 'Personagem', parent: null, visible: true, opacity: 1 }]; for (const k of ['meshes', 'deformers', 'physics', 'expressions', 'motions', 'ik', 'textures']) m[k] ??= [];
+  m.lipsync ??= { mode: 'vowel', gain: 1, smooth: 0.5, delay: 0, gate: 0.02, vis: {} }; m.auto ??= { blink: true, breath: true, blinkEvery: 4 }; m.seq ??= []; m.view ??= { x: 0, y: 0, scale: 1 };
+  m.tracking ??= defaultTracking();
+  return m;
+}
+async function openModel(id) {
+  const b = busy('Abrindo…');
+  try {
+    const m = await db.get('avatars', id); if (!m) throw new Error('Personagem não encontrada.');
+    M = normalize(m); if (!R) R = new RigRenderer(gl);
+    for (const t of [...R.tex.keys()]) R.dropTexture(t); R.prune([]);
+    const tex = await S.loadTextures(M); for (const [tid, bmp] of tex) { R.setTexture(tid, bmp); bmp.close(); }
+    if (tex.size < M.textures.length) toast('Algumas imagens desta personagem não estão no tablet.', 6000);
+    ev = new Evaluator(M); rt = new RigRuntime(M); values = ev.defaults(); sel = []; vsel.clear(); active = null; editExp = null; curExp = null; undoL = []; redoL = []; mode = 'model'; tool = 'sel';
+    $('#lib').hidden = true; $('#ed').hidden = false; document.body.classList.add('editing'); history.replaceState(null, '', 'rig.html?id=' + M.id);
+    resize(); fitView(); ui(); b.done();
+  } catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui abrir.', 6000); showLib(); }
+}
+async function closeModel() { await saveNow(); await gcTextures(); M = null; showLib(); }
+async function gcTextures() { const used = new Set(M.meshes.map((x) => x.tex)), gone = M.textures.filter((t) => !used.has(t.id)); for (const t of gone) await db.del('media', S.texKey(M.id, t.id)); if (gone.length) { M.textures = M.textures.filter((t) => used.has(t.id)); await S.saveModel(M); } }
+
+// ---------- salvar e desfazer ----------
+let saveT;
+function changed() { if (!M) return; $('#saved').textContent = 'Salvando…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 1500); }
+async function saveNow() {
+  if (!M) return; clearTimeout(saveT); needThumb = true; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  try { await S.saveModel(M); $('#saved').textContent = 'Salvo'; } catch (e) { console.error(e); $('#saved').textContent = 'Não salvou'; toast('O tablet está sem espaço para salvar.', 6000); }
+}
+function snap() { undoL.push(JSON.stringify(M)); if (undoL.length > 80) undoL.shift(); redoL = []; syncTop(); }
+function restore(s) { M = normalize(JSON.parse(s)); ev = new Evaluator(M); rt = new RigRuntime(M); R.prune(M.meshes); sel = sel.filter((id) => obj(id)); vsel.clear(); if (curExp) curExp = M.expressions.find((e) => e.id === curExp.id) || null; if (editExp) editExp = M.expressions.find((e) => e.id === editExp.id) || null; for (const p of M.params) values[p.id] ??= p.def; ui(); changed(); }
+function undo() { if (!undoL.length) return; redoL.push(JSON.stringify(M)); restore(undoL.pop()); }
+function redo() { if (!redoL.length) return; undoL.push(JSON.stringify(M)); restore(redoL.pop()); }
+function rebuild() { ev.rebuild(); rt.rebuild(); }
+
+// ---------- tela ----------
+function resize() { const r = area.getBoundingClientRect(); DPR = Math.min(2, devicePixelRatio || 1); for (const c of [gl, ov]) { c.width = Math.max(1, Math.round(r.width * DPR)); c.height = Math.max(1, Math.round(r.height * DPR)); } }
+function fitView() { const r = area.getBoundingClientRect(), k = Math.min(r.width / M.w, r.height / M.h) * 0.9; view = { k, x: (r.width - M.w * k) / 2, y: (r.height - M.h * k) / 2 }; }
+new ResizeObserver(() => { if (M) resize(); }).observe(area);
+
+let last = performance.now(), look = null, voice = null;
+function loop(t) {
+  requestAnimationFrame(loop); if (!M || $('#ed').hidden) return;
+  const dt = clamp((t - last) / 1000, 0.001, 0.1); last = t;
+  try {
+    if (mode === 'model') { shown = tool === 'mesh' ? ev.defaults() : editExp ? withExp(values, editExp) : values; list = ev.run(shown); }
+    else { list = rt.frame(dt, { pose: mode === 'test' && cam.pose.present ? cam.pose : null, voice: mode === 'test' ? activeVoice() : null, base: mode === 'test' ? {} : mode === 'phys' ? values : {}, look: mode === 'expr' ? null : look, physics: mode !== 'expr' && M.auto.physics !== false, auto: mode === 'test' }); shown = rt.values; }
+    if (needThumb) { needThumb = false; const l = ev.run(ev.defaults()), W = gl.width, H = gl.height; R.draw(l, fit(M.w, M.h, W, H, 0.02)); const c = document.createElement('canvas'); c.width = c.height = 240; const k = Math.min(W, H); c.getContext('2d').drawImage(gl, (W - k) / 2, (H - k) / 2, k, k, 0, 0, 240, 240); M.thumb = c.toDataURL('image/webp', 0.8); if (mode === 'model') list = ev.run(shown); }
+    const only = solo && mode === 'model' && sel.length ? soloSet() : null;
+    R.draw(list, [view.k * DPR, 0, 0, view.k * DPR, view.x * DPR, view.y * DPR], { only, dim: 0.25 });
+    overlay(); if (mode === 'test') meters();
+  } catch (e) { console.error(e); }
+}
+requestAnimationFrame(loop);
+function withExp(v, e) { const o = { ...v, [e.param]: 1 }; for (const s of e.set) { const p = P(s.param); if (p) o[s.param] = clamp(s.mode === 'add' ? (o[s.param] ?? p.def) + s.v : s.mode === 'mul' ? (o[s.param] ?? p.def) * s.v : s.v, p.min, p.max); } return o; }
+function soloSet() { const out = new Set(), walk = (id) => { const o = obj(id); if (isMesh(o)) out.add(id); else for (const c of childrenOf(M, id)) walk(c.id); }; sel.forEach(walk); return out; }
+
+// Pontos de edição de um objeto, na tela do modelo: malha = vértices; curva = grade; rotação = [pivô, ponta].
+function handlesOf(o) { if (!o) return null; if (isMesh(o)) return item(o.id)?.pts || null; return ev.handles(o.id); }
+
+function overlay() {
+  const W = ov.width / DPR, H = ov.height / DPR; og.setTransform(DPR, 0, 0, DPR, 0, 0); og.clearRect(0, 0, W, H);
+  const [fx, fy] = toS(0, 0); og.strokeStyle = 'rgba(34,29,51,.35)'; og.setLineDash([6, 6]); og.strokeRect(fx, fy, M.w * view.k, M.h * view.k); og.setLineDash([]);
+  if (mode === 'phys') physOverlay();
+  if (mode !== 'model') return;
+  const on = new Set(sel), editing = ['pts', 'brush', 'mesh'].includes(tool);
+  for (const it of list) {
+    const sOn = on.has(it.mesh.id); if (!sOn && !wireAll) continue;
+    const p = it.pts, t = it.mesh.tris; og.strokeStyle = sOn ? 'rgba(200,31,66,.75)' : 'rgba(47,127,208,.3)'; og.lineWidth = 1; og.beginPath();
+    for (let i = 0; i < t.length; i += 3) { const [a, b, c] = [t[i] * 2, t[i + 1] * 2, t[i + 2] * 2]; og.moveTo(...toS(p[a], p[a + 1])); og.lineTo(...toS(p[b], p[b + 1])); og.lineTo(...toS(p[c], p[c + 1])); og.closePath(); }
+    og.stroke();
+    if (sOn && it.mesh.id === sel[0] && editing) for (let i = 0; i < p.length; i += 2) { const [x, y] = toS(p[i], p[i + 1]), s = vsel.has(i / 2); og.fillStyle = s ? '#c81f42' : '#fff'; og.strokeStyle = '#221d33'; og.fillRect(x - (s ? 4 : 3), y - (s ? 4 : 3), s ? 8 : 6, s ? 8 : 6); og.strokeRect(x - (s ? 4 : 3), y - (s ? 4 : 3), s ? 8 : 6, s ? 8 : 6); }
+  }
+  for (const id of sel) {
+    const d = M.deformers.find((x) => x.id === id); if (!d) continue; const h = ev.handles(id); if (!h) continue; const first = id === sel[0];
+    if (d.type === 'warp') {
+      const C = d.cols + 1; og.strokeStyle = '#2f7fd0'; og.lineWidth = 1.5; og.beginPath();
+      for (let j = 0; j <= d.rows; j++) for (let i = 0; i <= d.cols; i++) { const k = (j * C + i) * 2, [x, y] = toS(h[k], h[k + 1]); if (i) { const [px, py] = toS(h[k - 2], h[k - 1]); og.moveTo(px, py); og.lineTo(x, y); } if (j) { const [px, py] = toS(h[k - C * 2], h[k - C * 2 + 1]); og.moveTo(px, py); og.lineTo(x, y); } }
+      og.stroke(); for (let k = 0; k < h.length; k += 2) { const [x, y] = toS(h[k], h[k + 1]), s = first && vsel.has(k / 2); og.fillStyle = s ? '#c81f42' : '#2f7fd0'; og.beginPath(); og.arc(x, y, s ? 6 : 5, 0, 7); og.fill(); }
+    } else {
+      const [x, y] = toS(h[0], h[1]), [tx, ty] = toS(h[2], h[3]); og.strokeStyle = '#2ba084'; og.lineWidth = 3; og.beginPath(); og.moveTo(x, y); og.lineTo(tx, ty); og.stroke();
+      og.fillStyle = first && vsel.has(0) ? '#c81f42' : '#2ba084'; og.beginPath(); og.arc(x, y, 9, 0, 7); og.fill(); og.fillStyle = '#fff'; og.beginPath(); og.arc(x, y, 4, 0, 7); og.fill();
+      og.fillStyle = first && vsel.has(1) ? '#c81f42' : '#2ba084'; og.beginPath(); og.arc(tx, ty, 7, 0, 7); og.fill();
+    }
+  }
+  if (lasso?.length > 1) { og.strokeStyle = '#221d33'; og.setLineDash([4, 4]); og.beginPath(); og.moveTo(...lasso[0]); for (const p of lasso) og.lineTo(...p); og.closePath(); og.stroke(); og.setLineDash([]); }
+  if (tool === 'brush' && hover) { og.strokeStyle = '#c81f42'; og.lineWidth = 2; og.beginPath(); og.arc(hover[0], hover[1], brush.r, 0, 7); og.stroke(); }
+}
+function physOverlay() {
+  let y = 14; og.font = '700 12px system-ui';
+  for (const ph of M.physics) { const s = rt.phys.st.get(ph.id); if (!s?.out) continue; const k = 50 / ((ph.len || 60) * s.n), x0 = ov.width / DPR - 70; og.fillStyle = 'rgba(255,255,255,.85)'; og.fillRect(x0 - 56, y - 4, 112, 70); og.fillStyle = '#221d33'; og.fillText(ph.name, x0 - 52, y + 8); og.strokeStyle = '#c81f42'; og.lineWidth = 3; og.beginPath(); s.out.forEach(([px, py], i) => (i ? og.lineTo(x0 + px * k, y + 14 + py * k) : og.moveTo(x0 + px * k, y + 14 + py * k))); og.stroke(); y += 76; }
+}
+
+// ---------- caneta e dedos ----------
+const ptrs = new Map(); let pinch = null, pan = null, drag = null, lasso = null, hover = null, penSeen = false, space = false;
+const pt = (e) => { const r = ov.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+ov.addEventListener('contextmenu', (e) => e.preventDefault());
+ov.onpointerdown = (e) => {
+  if (!M) return; ov.setPointerCapture(e.pointerId); if (e.pointerType === 'pen') penSeen = true;
+  ptrs.set(e.pointerId, pt(e));
+  if (ptrs.size >= 2) { if (drag) { drag.end?.(); drag = null; } lasso = null; const [a, b] = [...ptrs.values()]; pinch = { d: Math.hypot(a[0] - b[0], a[1] - b[1]), c: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], v: { ...view } }; return; }
+  if (e.button === 1 || e.button === 2 || (e.buttons & 2) || space || tool === 'pan' || (e.pointerType === 'touch' && penSeen)) { pan = { p: pt(e), v: { ...view } }; return; }
+  begin(e);
+};
+ov.onpointermove = (e) => {
+  if (!M) return; const p = pt(e); hover = p;
+  if (mode !== 'model' && !ptrs.size && (mode === 'test' || mode === 'phys') && e.pointerType !== 'touch') lookAt(p);
+  if (!ptrs.has(e.pointerId)) return; ptrs.set(e.pointerId, p);
+  if (pinch && ptrs.size >= 2) { const [a, b] = [...ptrs.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]), c = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], k = clamp(pinch.v.k * d / pinch.d, 0.05, 30); view = { k, x: c[0] - (pinch.c[0] - pinch.v.x) * (k / pinch.v.k), y: c[1] - (pinch.c[1] - pinch.v.y) * (k / pinch.v.k) }; return; }
+  if (pan) { view = { ...pan.v, x: pan.v.x + p[0] - pan.p[0], y: pan.v.y + p[1] - pan.p[1] }; return; }
+  drag?.move(e, p);
+};
+ov.onpointerup = ov.onpointercancel = (e) => { if (!ptrs.delete(e.pointerId)) return; if (ptrs.size < 2) pinch = null; if (!ptrs.size) { pan = null; drag?.end?.(e); drag = null; if (mode === 'phys' && e.pointerType === 'touch') look = null; } };
+ov.onpointerleave = () => { hover = null; };
+ov.addEventListener('wheel', (e) => { e.preventDefault(); if (!M) return; const p = pt(e), k = clamp(view.k * (e.deltaY < 0 ? 1.1 : 0.91), 0.05, 30); view = { k, x: p[0] - (p[0] - view.x) * (k / view.k), y: p[1] - (p[1] - view.y) * (k / view.k) }; }, { passive: false });
+function lookAt(p) { const r = ov.getBoundingClientRect(); look = [clamp((p[0] / r.width - 0.5) * 2.2, -1, 1), clamp((p[1] / r.height - 0.4) * 2.2, -1, 1)]; }
+
+function begin(e) {
+  const p = pt(e), m = toM(p);
+  if (mode !== 'model') { lookAt(p); drag = { move: (_, q) => lookAt(q) }; return; }
+  if (tool === 'sel') return pickAt(p, m, e);
+  if (tool === 'rot') return placeRot(m);
+  const o = prim(); if (!o) return toast('Escolha uma peça primeiro (toque nela ou na lista).');
+  if (tool === 'mesh') return meshTool(o, p, m, e);
+  if (tool === 'brush') return startBrush(e, m);
+  // pontos
+  const h = handlesOf(o); if (!h) return;
+  let best = -1, bd = 18 ** 2; for (let i = 0; i < h.length; i += 2) { const [x, y] = toS(h[i], h[i + 1]), d = (x - p[0]) ** 2 + (y - p[1]) ** 2; if (d < bd) { bd = d; best = i / 2; } }
+  if (best >= 0) { if (!vsel.has(best)) { if (!multi && !e.shiftKey) vsel.clear(); vsel.add(best); } drag = startMove(o, new Map([...vsel].map((i) => [i, 1])), m); return; }
+  lasso = [p]; drag = { move: (_, q) => lasso.push(q), end: () => { const poly = lasso; lasso = null; if (poly.length < 4) { if (!multi) vsel.clear(); return; } if (!multi && !e.shiftKey) vsel.clear(); for (let i = 0; i < h.length; i += 2) if (inPoly(toS(h[i], h[i + 1]), poly)) vsel.add(i / 2); } };
+}
+function inPoly([x, y], poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c; } return c; }
+function pickAt(p, m, e) {
+  for (let i = list.length - 1; i >= 0; i--) { const it = list[i]; if (it.op < 0.05) continue; if (locate(it.pts, it.mesh.tris, m[0], m[1])) { choose(it.mesh.id, multi || e.shiftKey); return; } }
+  if (!multi) { sel = []; vsel.clear(); ui(); }
+}
+function choose(id, add) { if (add) sel = sel.includes(id) ? sel.filter((x) => x !== id) : [...sel, id]; else sel = [id]; vsel.clear(); ui(); }
+
+// Onde vai a mudança: chave do parâmetro ativo (cria se faltar) ou a forma de repouso.
+function target(o) {
+  const p = activeP();
+  if (p && Math.abs((shown[p.id] ?? p.def) - p.def) > 1e-6) {
+    const v = values[p.id] ?? (editExp ? 1 : p.def); let i = keyIndex(o, p, v);
+    if (i < 0) { if (!autoKey) return null; addKey(o, p, v); i = keyIndex(o, p, v); }
+    return { form: o.keys[p.id].forms[i], p };
+  }
+  return { rest: true };
+}
+// Move pontos (índice -> peso) por dx, dy no espaço do modelo.
+function apply(o, tgt, w, dx, dy) {
+  if (isMesh(o)) {
+    const it = item(o.id); if (!it) return; const L = it.local, d = tgt.rest ? o.verts : tgt.form.d;
+    for (const [i, k] of w) { const [lx, ly] = ev.toLocal(o.parent, L[i * 2], L[i * 2 + 1], dx * k, dy * k); d[i * 2] += lx; d[i * 2 + 1] += ly; }
+  } else if (o.type === 'warp') {
+    const s = ev.state.get(o.id); if (!s) return;
+    if (tgt.rest) { const [lx, ly] = ev.toLocal(o.parent, o.rect.x, o.rect.y, dx, dy); o.rect.x += lx; o.rect.y += ly; return; }
+    for (const [i, k] of w) { const [lx, ly] = ev.toLocal(o.parent, s.pts[i * 2], s.pts[i * 2 + 1], dx * k, dy * k); tgt.form.d[i * 2] += lx; tgt.form.d[i * 2 + 1] += ly; }
+  } else {
+    const h = ev.handles(o.id), s = ev.state.get(o.id); if (!h || !s) return;
+    if (w.has(0)) { const [lx, ly] = ev.toLocal(o.parent, s.x, s.y, dx, dy); if (tgt.rest) { o.x += lx; o.y += ly; } else { tgt.form.x += lx; tgt.form.y += ly; } }
+    else if (w.has(1)) {
+      const a0 = Math.atan2(h[3] - h[1], h[2] - h[0]), a1 = Math.atan2(h[3] + dy - h[1], h[2] + dx - h[0]), da = Math.atan2(Math.sin(a1 - a0), Math.cos(a1 - a0));
+      if (tgt.rest) { o.dir = (o.dir ?? -Math.PI / 2) + da; const len = Math.hypot(h[2] + dx - h[0], h[3] + dy - h[1]) / Math.max(0.01, s.s); o.len = Math.max(10, len); } else tgt.form.a += (da * 180) / Math.PI;
+    }
+  }
+}
+function startMove(o, w, m0) {
+  snap(); const tgt = target(o); if (!tgt) { undoL.pop(); toast('Toque em ◆ para criar uma chave neste valor, ou ligue a chave automática.'); return null; }
+  if (tgt.rest && o.type === 'warp') hint('Na forma de repouso, a grade inteira se move. Para dobrar a grade, escolha um parâmetro.', 2500);
+  let lastM = m0; return { move: (_, p) => { const m = toM(p); apply(o, tgt, w, m[0] - lastM[0], m[1] - lastM[1]); lastM = m; }, end: () => { changed(); syncKeys(); } };
+}
+function startBrush(e, m0) {
+  const objs = sel.map(obj).filter((o) => o && o.type !== 'rot'); if (!objs.length) return;
+  snap(); const tg = objs.map((o) => [o, target(o)]).filter(([o, t]) => t && !(t.rest && o.type === 'warp'));
+  if (!tg.length) { undoL.pop(); return toast('Toque em ◆ para criar uma chave neste valor.'); }
+  let lastM = m0;
+  return (drag = { move: (ev2, p) => {
+    const m = toM(p), dx = m[0] - lastM[0], dy = m[1] - lastM[1], r = brush.r / view.k, pr = ev2.pointerType === 'pen' ? clamp(ev2.pressure * 1.6, 0.15, 1) : 1; lastM = m;
+    for (const [o, t] of tg) { const h = handlesOf(o); if (!h) continue; const w = new Map(); for (let i = 0; i < h.length; i += 2) { const d = Math.hypot(h[i] - m[0], h[i + 1] - m[1]) / r; if (d < 1) w.set(i / 2, (1 - d * d) ** 2 * brush.s * pr); } if (w.size) apply(o, t, w, dx, dy); }
+  }, end: () => { changed(); syncKeys(); } });
+}
+
+// ---------- editar malha (forma de repouso; a textura acompanha) ----------
+function meshTool(o, p, m, e) {
+  if (!isMesh(o)) return toast('Editar malha funciona só em peças com imagem.');
+  const it = item(o.id); if (!it) return; const tex = M.textures.find((t) => t.id === o.tex), near = nearestVertex(it.pts, m[0], m[1], (meshSub === 'add' ? 8 : 16) / view.k);
+  if (meshSub === 'del') {
+    if (near < 0) return; if (o.verts.length / 2 <= 3) return toast('A malha precisa de pelo menos 3 pontos.');
+    snap(); const oldV = [...it.pts], oldT = o.tris, keep = [...Array(o.verts.length / 2).keys()].filter((i) => i !== near);
+    o.verts = keep.flatMap((i) => [o.verts[i * 2], o.verts[i * 2 + 1]]); o.uv = keep.flatMap((i) => [o.uv[i * 2], o.uv[i * 2 + 1]]);
+    const nv = keep.flatMap((i) => [oldV[i * 2], oldV[i * 2 + 1]]); o.tris = tri(nv, (cx, cy) => !!locate(oldV, oldT, cx, cy));
+    remapMeshForms(o, keep.map((i) => ({ i }))); vsel.clear(); rebuild(); changed(); return;
+  }
+  if (meshSub === 'add' && near < 0) {
+    snap(); const oldV = [...it.pts], oldT = o.tris, n = o.verts.length / 2, loc = Float64Array.from(m); if (o.parent) inverseTo(ev, o.parent, loc);
+    o.verts = [...o.verts, loc[0], loc[1]]; o.uv = [...o.uv, (m[0] - tex.x) / tex.w, (m[1] - tex.y) / tex.h];
+    const nv = [...oldV, m[0], m[1]], edge = avgEdge(oldV, oldT) * 2.5;
+    o.tris = tri(nv, (cx, cy, t) => !!locate(oldV, oldT, cx, cy) || (t.includes(n) && maxEdge(nv, t) < edge));
+    const at = locate(oldV, oldT, m[0], m[1]); remapMeshForms(o, [...[...Array(n).keys()].map((i) => ({ i })), at ? { tri: at.tri, w: at.w } : { i: nearestVertex(oldV, m[0], m[1], 1e9) }]);
+    rebuild(); changed(); return;
+  }
+  if (near < 0) return;
+  if (!vsel.has(near)) { if (!multi) vsel.clear(); vsel.add(near); }
+  snap(); let lastM = m;
+  drag = { move: (_, q) => { const mm = toM(q), dx = mm[0] - lastM[0], dy = mm[1] - lastM[1]; lastM = mm; const uv = [...o.uv]; for (const i of vsel) { const [lx, ly] = ev.toLocal(o.parent, it.local[i * 2], it.local[i * 2 + 1], dx, dy); o.verts[i * 2] += lx; o.verts[i * 2 + 1] += ly; uv[i * 2] += dx / tex.w; uv[i * 2 + 1] += dy / tex.h; } o.uv = uv; }, end: () => changed() };
+}
+function tri(pts, keep) { const t = delaunay(pts), out = []; for (let i = 0; i < t.length; i += 3) { const a = [t[i], t[i + 1], t[i + 2]], cx = (pts[a[0] * 2] + pts[a[1] * 2] + pts[a[2] * 2]) / 3, cy = (pts[a[0] * 2 + 1] + pts[a[1] * 2 + 1] + pts[a[2] * 2 + 1]) / 3; if (keep(cx, cy, a)) out.push(...a); } return out; }
+const edgeLen = (p, a, b) => Math.hypot(p[a * 2] - p[b * 2], p[a * 2 + 1] - p[b * 2 + 1]);
+const maxEdge = (p, [a, b, c]) => Math.max(edgeLen(p, a, b), edgeLen(p, b, c), edgeLen(p, c, a));
+function avgEdge(p, t) { let s = 0; for (let i = 0; i < t.length; i += 3) s += edgeLen(p, t[i], t[i + 1]); return t.length ? s / (t.length / 3) : 50; }
+
+// ---------- deformadores ----------
+function commonParent(objs) { const ps = new Set(objs.map((o) => o.parent || null)); return ps.size === 1 ? [...ps][0] : null; }
+function restEval() { const e = new Evaluator(M); e.run(e.defaults()); return e; }
+function wrapWarp() {
+  const objs = sel.map(obj).filter(Boolean); if (!objs.length) return toast('Escolha as peças que a curva vai envolver.');
+  snap(); const parent = commonParent(objs), e0 = restEval(), pts = [];
+  for (const o of objs) { if (isMesh(o)) pts.push(...e0.drawList.find((x) => x.mesh.id === o.id).pts); else pts.push(...e0.handles(o.id)); }
+  const loc = Float64Array.from(pts); if (parent) inverseTo(e0, parent, loc);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (let i = 0; i < loc.length; i += 2) { x0 = Math.min(x0, loc[i]); x1 = Math.max(x1, loc[i]); y0 = Math.min(y0, loc[i + 1]); y1 = Math.max(y1, loc[i + 1]); }
+  const w = x1 - x0 || 10, h = y1 - y0 || 10, d = newWarp('Curva ' + (M.deformers.length + 1), { x: x0 - w * 0.06, y: y0 - h * 0.06, w: w * 1.12, h: h * 1.12 }, 3, 3, { parent });
+  M.deformers.push(d); for (const o of objs) if (canParent(M, o, d.id)) reparent(M, o, d.id);
+  rebuild(); sel = [d.id]; vsel.clear(); tool = 'pts'; ui(); changed(); toast('Curva criada. Escolha um parâmetro, mova o controle e arraste os pontos azuis.');
+}
+function placeRot(m) {
+  const objs = sel.map(obj).filter(Boolean); if (!objs.length) { tool = 'sel'; ui(); return toast('Escolha as peças que vão girar e depois toque no pivô.'); }
+  snap(); const parent = commonParent(objs), e0 = restEval(), loc = Float64Array.from(m); if (parent) inverseTo(e0, parent, loc);
+  const d = newRot('Rotação ' + (M.deformers.length + 1), loc[0], loc[1], { parent, len: 90 / view.k }); M.deformers.push(d);
+  for (const o of objs) if (canParent(M, o, d.id)) reparent(M, o, d.id);
+  rebuild(); sel = [d.id]; vsel.clear(); tool = 'pts'; ui(); changed(); toast('Rotação criada. Com um parâmetro ativo, arraste a ponta verde para girar.');
+}
+function removeObj(o) {
+  snap();
+  if (isMesh(o)) { M.meshes = M.meshes.filter((x) => x !== o); for (const x of M.meshes) x.mask = (x.mask || []).filter((id) => id !== o.id); }
+  else { for (const c of childrenOf(M, o.id)) reparent(M, c, o.parent || null); M.deformers = M.deformers.filter((x) => x !== o); M.ik = M.ik.filter((k) => k.a !== o.id && k.b !== o.id); }
+  sel = sel.filter((id) => id !== o.id); rebuild(); R.prune(M.meshes); ui(); changed();
+}
+
+// ---------- interface ----------
+function ui() { syncTop(); tools(); left(); right(); opts(); $('#ed').classList.toggle('noleft', mode !== 'model'); }
+function syncTop() {
+  if (!M) return; const modeBtn = (k, t) => el('button', { pressed: mode === k, onclick: () => setMode(k) }, t);
+  $('#top').replaceChildren(el('button', { onclick: closeModel }, icon('left'), 'Personagens'),
+    el('input', { type: 'text', value: M.name, label: 'Nome', onchange: (e) => { M.name = e.target.value.trim().slice(0, 40) || 'Sem nome'; changed(); } }),
+    el('button', { label: 'Desfazer', disabled: !undoL.length, onclick: undo }, icon('undo')), el('button', { label: 'Refazer', disabled: !redoL.length, onclick: redo }, icon('redo')),
+    el('span', { className: 'sp' }),
+    el('div', { className: 'modes' }, modeBtn('model', 'Modelar'), modeBtn('expr', 'Expressões'), modeBtn('phys', 'Física'), modeBtn('test', 'Testar')),
+    el('span', { className: 'sp' }), el('span', { id: 'saved' }, 'Salvo'),
+    el('button', { className: 'drawer', onclick: () => $('#ed').classList.toggle('showL') }, icon('layers'), 'Peças'), el('button', { className: 'drawer', onclick: () => $('#ed').classList.toggle('showR') }, icon('gear'), 'Painel'),
+    el('button', { onclick: exportMenu }, icon('export'), 'Exportar'), el('button', { className: 'primary', onclick: useInStudio }, icon('face'), 'Usar no VTuber'));
+}
+function setMode(k) {
+  if (mode === k) return; mode = k; look = null; if (k !== 'model') { editExp = null; } rt.phys.reset();
+  if (k !== 'test') { cam.stopCamera(); stopVoice(); }
+  $('#area').className = mode === 'test' ? bg : ''; ui();
+}
+const TOOLS = [['sel', 'move', 'Escolher', 'V'], ['pts', 'pts', 'Pontos', 'A'], ['brush', 'brush', 'Deformar', 'B'], ['mesh', 'mesh', 'Malha', 'M'], ['rot', 'bone', 'Rotação', 'R'], ['pan', 'hand', 'Mão', 'H']];
+function tools() {
+  const t = $('#tools'); if (mode !== 'model') { t.hidden = true; return; } t.hidden = false;
+  t.replaceChildren(...TOOLS.map(([k, ic, n, key]) => el('button', { pressed: tool === k, label: `${n} (${key})`, onclick: () => { tool = k; vsel.clear(); ui(); } }, icon(ic), n)), el('hr'),
+    el('button', { label: 'Mostrar todas as malhas', pressed: wireAll, onclick: () => { wireAll = !wireAll; tools(); } }, icon('guide'), 'Malhas'),
+    el('button', { label: 'Apagar o resto', pressed: solo, onclick: () => { solo = !solo; tools(); } }, icon('eye'), 'Foco'),
+    el('button', { label: 'Encaixar na tela', onclick: fitView }, icon('fit'), 'Encaixar'));
+}
+function hint(t, ms) { const h = $('#hint'); h.textContent = t; h.hidden = !t; clearTimeout(hint.t); if (ms) hint.t = setTimeout(() => { h.hidden = true; }, ms); }
+function opts() {
+  const o = $('#opts'); o.classList.remove('banner'); o.hidden = false;
+  if (mode !== 'model') { o.hidden = true; hint(''); return; }
+  toolOpts(o);
+  if (editExp) { o.classList.add('banner'); o.prepend(el('b', {}, `${editExp.icon} ${editExp.name}`), el('button', { className: 'primary', onclick: () => { const e = editExp; editExp = null; active = null; values[e.param] = 0; curExp = e; setMode('expr'); } }, icon('check'), 'Concluir')); hint('O que você deformar agora vale só para esta expressão.'); }
+}
+function toolOpts(o) {
+  const ak = el('button', { pressed: autoKey, onclick: () => { autoKey = !autoKey; opts(); } }, icon('key'), 'Chave automática'), ms = el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); } }, 'Várias');
+  const p = activeP(), where = p && Math.abs((values[p.id] ?? p.def) - p.def) > 1e-6 ? `Editando: ${p.name} = ${num(values[p.id])}` : 'Editando a forma de repouso';
+  if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), ak);
+  else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover ponto'], ['del', 'Tirar ponto']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'));
+  else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), ak);
+  else if (tool === 'rot') o.replaceChildren(el('span', { css: 'font-size:13.5px;font-weight:700' }, 'Toque onde fica o pivô (a junta) das peças escolhidas.'));
+  else o.replaceChildren(ms, el('button', { onclick: () => { sel = M.meshes.map((x) => x.id); ui(); } }, 'Todas as peças'), el('button', { onclick: () => { sel = []; ui(); } }, 'Nenhuma'));
+  hint(tool === 'mesh' ? 'Editar malha: mostra a forma de repouso. Os pontos levam a imagem junto.' : ['pts', 'brush'].includes(tool) ? where : '');
+}
+
+// árvore de peças
+const closedTree = new Set();
+function left() {
+  const L = $('#left'); if (mode !== 'model') return;
+  const node = (o, depth) => {
+    const kind = isMesh(o) ? ['m', 'IMG'] : o.type === 'warp' ? ['w', 'CURVA'] : ['r', 'GIRO'], kids = isMesh(o) ? [] : childrenOf(M, o.id).sort((a, b) => (isMesh(a) - isMesh(b)) || (b.z ?? 0) - (a.z ?? 0));
+    const row = el('div', { className: 'node' + (sel[0] === o.id ? ' on' : sel.includes(o.id) ? ' sub' : '') + (isMesh(o) && !o.visible ? ' hid' : ''), css: `padding-left:${4 + depth * 14}px`, onclick: (e) => choose(o.id, multi || e.shiftKey || e.ctrlKey) },
+      kids.length ? el('span', { className: 'tw', onclick: (e) => { e.stopPropagation(); closedTree.has(o.id) ? closedTree.delete(o.id) : closedTree.add(o.id); left(); } }, closedTree.has(o.id) ? '▸' : '▾') : el('span', { className: 'tw' }),
+      el('span', { className: 'k ' + kind[0] }, kind[1]), el('b', {}, o.name), Object.keys(o.keys || {}).length ? el('span', { title: 'Tem chaves', css: 'color:var(--ruby);font-size:11px' }, '◆') : null,
+      isMesh(o) && el('button', { label: o.visible ? 'Esconder' : 'Mostrar', onclick: (e) => { e.stopPropagation(); snap(); o.visible = !o.visible; left(); changed(); } }, icon(o.visible ? 'eye' : 'off')));
+    return [row, ...(closedTree.has(o.id) ? [] : kids.flatMap((k) => node(k, depth + 1)))];
+  };
+  const roots = [...M.deformers.filter((d) => !d.parent), ...M.meshes.filter((x) => !x.parent).sort((a, b) => b.z - a.z)];
+  L.replaceChildren(el('h3', {}, `Peças (${M.meshes.length})`, el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); left(); } }, 'Várias')), ...roots.flatMap((o) => node(o, 0)));
+}
+
+// painel da direita
+function right() { const r = $('#right'); r.replaceChildren(...(mode === 'model' ? modelPanel() : mode === 'expr' ? exprPanel() : mode === 'phys' ? physPanel() : testPanel()).flat().filter(Boolean)); }
+
+function modelPanel() {
+  const o = prim(), out = [];
+  if (!M.deformers.length) out.push(el('div', { className: 'box', css: 'margin:0 0 12px;background:#fff8dc' }, el('b', {}, 'Comece pelo rig automático'), el('p', { css: 'font-size:13.5px;margin:4px 0 8px' }, 'Ele monta cabeça, olhos, boca, sobrancelhas, corpo e cabelo com física, pelos nomes das camadas. Depois você ajusta cada forma.'), el('button', { className: 'primary', onclick: runAuto }, icon('wand'), 'Rig automático')));
+  if (o) out.push(props(o));
+  out.push(paramsBlock());
+  return out;
+}
+async function runAuto() {
+  if (M.deformers.length && !(await confirmBox('Refazer o rig automático?', 'Os deformadores, as chaves e a física atuais serão trocados pelos do rig automático. Expressões continuam. Dá para desfazer.', 'Refazer'))) return;
+  snap(); try { const r = autoRig(M); rebuild(); rt.phys.reset(); sel = []; ui(); changed(); await ask('Rig automático pronto', () => [el('p', { css: 'margin-top:8px' }, 'Montei: ' + r.done.join(', ') + '.'), r.hint && el('p', {}, r.hint), el('p', { className: 'soft' }, 'Mexa nos controles de cada parâmetro para ver. Para corrigir uma forma: toque no parâmetro, leve o controle até a chave (◆) e use Pontos ou Deformar.')]); }
+  catch (e) { console.error(e); undo(); toast(e.message || 'O rig automático falhou.', 6000); }
+}
+function props(o) {
+  const box = el('div', { className: 'box', css: 'margin:0 0 12px' }), parents = [['', 'Nenhum (raiz)'], ...M.deformers.filter((d) => d !== o && canParent(M, o, d.id)).map((d) => [d.id, (d.type === 'warp' ? 'Curva: ' : 'Giro: ') + d.name])];
+  const rename = el('input', { type: 'text', value: o.name, onchange: (e) => { snap(); o.name = e.target.value.trim() || o.name; left(); changed(); } });
+  box.append(el('h3', { css: 'margin:0' }, isMesh(o) ? 'Peça' : o.type === 'warp' ? 'Deformador de curva' : 'Deformador de rotação', sel.length > 1 ? el('span', { className: 'soft', css: 'font-size:12px' }, `+${sel.length - 1} escolhidas`) : null), rename,
+    field('Dentro de', select(parents, o.parent || '', (v) => { snap(); if (!reparent(M, o, v || null)) toast('Não dá: isso criaria um ciclo.'); rebuild(); ui(); changed(); })));
+  if (isMesh(o)) {
+    const masks = (o.mask || []).map((id) => M.meshes.find((x) => x.id === id)?.name).filter(Boolean);
+    box.append(slider('Opacidade', o.opacity, 0, 1, 0.01, (v) => { o.opacity = v; }),
+      field('Mistura', select([['normal', 'Normal'], ['multiply', 'Multiplicar'], ['add', 'Somar luz']], o.blend || 'normal', (v) => { snap(); o.blend = v; changed(); })),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Ordem'), el('button', { label: 'Para frente', onclick: () => zMove(o, 1) }, icon('up')), el('button', { label: 'Para trás', onclick: () => zMove(o, -1) }, icon('down')), el('span', { className: 'soft', css: 'font-size:12px' }, 'z ' + Math.round(o.z))),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => pickMask(o) }, 'Recorte: ' + (masks.length ? masks.join(', ').slice(0, 26) : 'nenhum')), masks.length ? el('button', { pressed: !!o.maskInvert, onclick: () => { snap(); o.maskInvert = !o.maskInvert; right(); changed(); } }, 'Inverter') : null),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Malha'), el('button', { onclick: () => remeshSel(0.65) }, 'Mais pontos'), el('button', { onclick: () => remeshSel(1.5) }, 'Menos pontos')));
+  } else if (o.type === 'warp') {
+    const has = Object.keys(o.keys).length;
+    box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Grade'), ...[2, 3, 4, 5].map((n) => el('button', { pressed: o.cols === n, disabled: !!has, onclick: () => { snap(); o.cols = o.rows = n; rebuild(); right(); changed(); } }, `${n}x${n}`))), has ? el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px' }, 'A grade só muda antes de criar chaves.') : null);
+  } else box.append(el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:8px' }, 'Pivô redondo: arraste para mudar a junta. Ponta: com um parâmetro ativo, gire; sem parâmetro, muda o tamanho da alça.'));
+  box.append(el('div', { className: 'row', css: 'margin-top:10px' }, el('button', { onclick: wrapWarp }, icon('curve'), 'Envolver em curva'), el('button', { onclick: () => { tool = 'rot'; ui(); } }, icon('bone'), 'Rotação'), el('button', { className: 'danger', label: 'Apagar', onclick: async () => { if (await confirmBox('Apagar ' + o.name + '?', isMesh(o) ? 'A peça sai do modelo. Dá para desfazer.' : 'O que estava dentro passa para o nível de cima. Dá para desfazer.')) removeObj(o); } }, icon('trash'))));
+  return box;
+}
+function zMove(o, dir) { const l = [...M.meshes].sort((a, b) => a.z - b.z), i = l.indexOf(o), j = i + dir; if (j < 0 || j >= l.length) return; snap(); [o.z, l[j].z] = [l[j].z, o.z]; if (o.z === l[j].z) o.z += dir; right(); left(); changed(); }
+async function pickMask(o) {
+  const cur = new Set(o.mask || []), out = await ask('Recortar ' + o.name + ' por', (c) => [el('p', { className: 'soft', css: 'margin-top:6px' }, 'A peça só aparece onde estas outras estão desenhadas (como as íris dentro do branco do olho).'),
+    el('div', { css: 'max-height:50dvh;overflow:auto;margin-top:10px' }, M.meshes.filter((x) => x !== o).sort((a, b) => b.z - a.z).map((x) => el('label', { css: 'display:flex;gap:8px;align-items:center;padding:6px 0;font-weight:700' }, el('input', { type: 'checkbox', checked: cur.has(x.id), onchange: (e) => (e.target.checked ? cur.add(x.id) : cur.delete(x.id)) }), x.name))),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Pronto'), el('button', { onclick: () => c(false) }, 'Cancelar'))]);
+  if (!out) return; snap(); o.mask = [...cur]; right(); changed();
+}
+async function remeshSel(k) {
+  const ms = sel.map(obj).filter(isMesh); if (!ms.length) return toast('Escolha uma peça com imagem.');
+  if (ms.some((x) => Object.keys(x.keys).length) && !(await confirmBox('Refazer a malha?', 'As formas guardadas nas chaves destas peças serão perdidas. Dá para desfazer.', 'Refazer'))) return;
+  snap(); const b = busy('Refazendo a malha…');
+  try { for (const x of ms) { const par = x.parent; await S.remesh(M, x, k); if (par) reparent(M, x, par); } rebuild(); R.prune([]); vsel.clear(); changed(); }
+  catch (e) { toast(e.message); } b.done(); ui();
+}
+
+// parâmetros
+function paramsBlock() {
+  const o = prim(), groups = new Map(); for (const p of M.params) { if (p.exp && !(editExp && p.id === editExp.param)) continue; const g = p.group || 'meus'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(p); }
+  return [el('h3', {}, 'Parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { for (const p of M.params) values[p.id] = p.def; active = null; right(); opts(); } }, 'Zerar'), el('button', { onclick: () => editParam() }, icon('plus'), 'Novo'))),
+    !o && el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, 'Escolha uma peça para ver e criar as chaves dela.'),
+    ...[...groups].map(([g, l]) => { const d = el('details', { className: 'pg', open: openGroups.has(g) || l.some((p) => p.id === active), ontoggle: () => (d.open ? openGroups.add(g) : openGroups.delete(g)) }, el('summary', {}, g), ...l.map((p) => paramRow(p, o))); return d; })];
+}
+function paramRow(p, o) {
+  const keyed = (v) => sel.map(obj).some((x) => x && keyIndex(x, p, v) >= 0), v0 = values[p.id] ?? p.def, ats = o?.keys?.[p.id]?.at || [];
+  const out = el('output', {}, num(v0)), kb = el('button', { label: 'Chave neste valor', className: keyed(v0) && Math.abs(v0 - p.def) > 1e-6 ? 'has' : '', onclick: (e) => { e.stopPropagation(); toggleKey(p); } }, '◆');
+  const step = (p.max - p.min) / 300, rng = el('input', { type: 'range', min: p.min, max: p.max, step, value: v0, oninput: () => {
+    let v = +rng.value; for (const a of [...ats, p.def, p.min, p.max]) if (Math.abs(v - a) < (p.max - p.min) * 0.025) v = a; values[p.id] = v; out.textContent = num(v); kb.className = keyed(v) && Math.abs(v - p.def) > 1e-6 ? 'has' : '';
+    if (active !== p.id) { active = p.id; row.parentElement?.querySelectorAll('.prm.on').forEach((x) => x.classList.remove('on')); row.classList.add('on'); } opts();
+  } });
+  const row = el('div', { className: 'prm' + (active === p.id ? ' on' : '') },
+    el('div', { className: 'top', onclick: () => { active = active === p.id ? null : p.id; right(); opts(); } }, el('span', { title: p.id }, p.name), out, kb, !STD.has(p.id) && !p.exp ? el('button', { label: 'Editar parâmetro', onclick: (e) => { e.stopPropagation(); editParam(p); } }, '✎') : null),
+    el('div', { className: 'rail' }, ats.map((a) => el('i', { css: `left:${((a - p.min) / (p.max - p.min)) * 100}%` }))), rng);
+  return row;
+}
+function toggleKey(p) {
+  const objs = sel.map(obj).filter(Boolean), v = values[p.id] ?? p.def; if (!objs.length) return toast('Escolha uma peça primeiro.');
+  if (Math.abs(v - p.def) < 1e-6) return toast('Mova o controle para longe do valor padrão e toque em ◆.');
+  snap(); const has = objs.some((o) => keyIndex(o, p, v) >= 0);
+  for (const o of objs) has ? removeKey(o, p, v) : addKey(o, p, v);
+  active = p.id; right(); left(); opts(); changed(); toast(has ? 'Chave apagada.' : 'Chave criada. Agora arraste os pontos para dar a forma.');
+}
+function syncKeys() { if (mode === 'model') { right(); left(); } }
+async function editParam(p) {
+  const d = p ? { ...p } : { id: 'ParamMeu' + (M.params.length + 1), name: 'Meu parâmetro', min: -1, max: 1, def: 0, group: 'meus' };
+  const r = await ask(p ? 'Parâmetro' : 'Novo parâmetro', (c) => {
+    const f = (k, l, t = 'text') => field(l, el('input', { type: t, value: d[k], step: 'any', oninput: (e) => { d[k] = t === 'number' ? +e.target.value : e.target.value; } }));
+    return [f('name', 'Nome'), !p && f('id', 'ID (para exportar, sem espaços)'), el('div', { css: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' }, f('min', 'Mínimo', 'number'), f('def', 'Padrão', 'number'), f('max', 'Máximo', 'number')), f('group', 'Grupo'),
+      el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c('ok') }, 'Salvar'), p && el('button', { className: 'danger', onclick: () => c('del') }, 'Apagar'), el('button', { onclick: () => c() }, 'Cancelar'))];
+  });
+  if (!r) return;
+  if (r === 'del') { snap(); dropParam(M, p.id); delete values[p.id]; if (active === p.id) active = null; right(); return changed(); }
+  if (!(d.min < d.max) || d.def < d.min || d.def > d.max) return toast('Os números precisam ficar: mínimo ≤ padrão ≤ máximo.');
+  d.id = String(d.id).replace(/[^\w]/g, '');
+  if (!p && (!d.id || M.params.some((x) => x.id === d.id))) return toast('Esse ID já existe ou está vazio.');
+  snap(); if (p) Object.assign(p, { name: d.name, min: d.min, max: d.max, def: d.def, group: d.group || 'meus' }); else { M.params.push(newParam(d.id, d.name, d.min, d.max, d.def, d.group || 'meus')); values[d.id] = d.def; active = d.id; openGroups.add(d.group || 'meus'); }
+  rebuild(); right(); changed();
+}
+
+// ---------- expressões ----------
+function exprPanel() {
+  const e = curExp;
+  return [el('h3', {}, 'Expressões', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: newExp }, icon('plus'), 'Nova expressão'), el('button', { onclick: fromLibrary }, 'Biblioteca'))),
+    !M.expressions.length && el('p', { className: 'soft', css: 'font-size:13.5px' }, 'Cada expressão muda parâmetros (sorriso, olhos, sobrancelhas) e pode ter malhas só dela. Toque para ligar e desligar; várias juntas se combinam.'),
+    el('div', { className: 'exps' }, M.expressions.map((x) => el('button', { pressed: rt.expr.active(x), className: x === e ? 'ed' : '', onclick: () => { trigger(x); curExp = x; right(); } }, el('span', { className: 'ic' }, x.icon), x.name, x.key ? el('small', {}, x.key.toUpperCase()) : null))),
+    M.expressions.length ? el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => { rt.expr.clear(); right(); } }, 'Desligar todas')) : null,
+    e && expEditor(e), seqBlock()];
+}
+function trigger(e, o) { const was = rt.expr.active(e); rt.expr.toggle(e, o); if (!was && e.sound) playSound(e.sound); }
+async function playSound(id) { const r = await db.get('media', id); if (r) { const a = new Audio(URL.createObjectURL(r.blob)); a.onended = () => URL.revokeObjectURL(a.src); a.play().catch(() => {}); } }
+async function newExp() {
+  const name = await ask('Nova expressão', (c) => { const i = el('input', { type: 'text', value: '', placeholder: 'Ex.: Muito feliz', onkeydown: (e) => e.key === 'Enter' && c(i.value) }); setTimeout(() => i.focus()); return [field('Nome', i), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(i.value) }, 'Criar'), el('button', { onclick: () => c() }, 'Cancelar'))]; });
+  if (!name?.trim()) return; snap(); curExp = addExpression(M, name.trim().slice(0, 30), '🙂'); for (const p of M.params) values[p.id] ??= p.def; rebuild(); right(); changed();
+}
+async function fromLibrary() {
+  const pick = new Set(), have = new Set(M.expressions.map((e) => e.name));
+  const ok = await ask('Biblioteca de expressões', (c) => [el('p', { className: 'soft', css: 'margin-top:6px' }, 'São pontos de partida que usam os parâmetros padrão. Depois você refina com malhas próprias.'),
+    el('div', { css: 'display:grid;grid-template-columns:1fr 1fr;gap:4px;margin-top:10px' }, LIBRARY.map(([n, ic]) => el('label', { css: 'display:flex;gap:8px;align-items:center;padding:5px;font-weight:700' + (have.has(n) ? ';opacity:.45' : '') }, el('input', { type: 'checkbox', disabled: have.has(n), onchange: (e) => (e.target.checked ? pick.add(n) : pick.delete(n)) }), ic + ' ' + n))),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Adicionar'), el('button', { onclick: () => { LIBRARY.forEach(([n]) => !have.has(n) && pick.add(n)); c(true); } }, 'Todas'), el('button', { onclick: () => c(false) }, 'Cancelar'))]);
+  if (!ok || !pick.size) return; snap(); for (const [n, ic, set] of LIBRARY) if (pick.has(n)) curExp = addExpression(M, n, ic, set); for (const p of M.params) values[p.id] ??= p.def; rebuild(); right(); changed();
+}
+function expEditor(e) {
+  const modeNames = [['set', 'Igual a'], ['add', 'Somar'], ['mul', 'Multiplicar']], upd = () => changed();
+  const setRows = e.set.map((s, i) => el('div', { className: 'setrow' }, select(paramOpts().filter(([id]) => !P(id)?.exp), s.param, (v) => { s.param = v; upd(); }), el('input', { type: 'number', step: 0.05, value: s.v, onchange: (ev2) => { s.v = +ev2.target.value; upd(); } }), select(modeNames, s.mode, (v) => { s.mode = v; upd(); }), el('button', { label: 'Tirar', onclick: () => { snap(); e.set.splice(i, 1); right(); upd(); } }, '×')));
+  const meshCount = [...M.meshes, ...M.deformers].filter((o) => o.keys[e.param]).length;
+  return el('div', { className: 'box' },
+    el('div', { css: 'display:grid;grid-template-columns:64px 1fr;gap:6px' }, el('input', { type: 'text', value: e.icon, label: 'Ícone', css: 'text-align:center;font-size:22px', onchange: (ev2) => { e.icon = [...ev2.target.value.trim()].slice(0, 2).join('') || '🙂'; right(); upd(); } }), el('input', { type: 'text', value: e.name, label: 'Nome', onchange: (ev2) => { e.name = ev2.target.value.trim().slice(0, 30) || e.name; right(); upd(); } })),
+    slider('Intensidade', e.intensity, 0, 1.5, 0.05, (v) => { e.intensity = v; }),
+    el('div', { css: 'display:grid;grid-template-columns:1fr 1fr;gap:8px' }, slider('Entrada (s)', e.fadeIn, 0, 2, 0.05, (v) => { e.fadeIn = v; }), slider('Saída (s)', e.fadeOut, 0, 2, 0.05, (v) => { e.fadeOut = v; })),
+    el('div', { css: 'display:grid;grid-template-columns:1fr 1fr;gap:8px' }, field('Curva', select(Object.entries(EASE_NAMES), e.ease, (v) => { e.ease = v; upd(); })), field('Prioridade', el('input', { type: 'number', value: e.priority || 0, onchange: (ev2) => { e.priority = +ev2.target.value || 0; upd(); } }))),
+    slider('Duração (0 = fica ligada)', e.hold || 0, 0, 10, 0.5, (v) => { e.hold = v; }, (v) => (v ? v + ' s' : 'fica')),
+    el('div', { className: 'row', css: 'margin-top:10px' }, el('button', { onclick: (ev2) => captureKey(e, ev2.currentTarget) }, 'Atalho: ' + (e.key ? e.key.toUpperCase() : 'nenhum')), e.key ? el('button', { onclick: () => { e.key = ''; right(); upd(); } }, '×') : null,
+      el('button', { onclick: () => pickSound(e) }, icon('music'), e.sound ? 'Trocar som' : 'Som'), e.sound ? el('button', { label: 'Ouvir', onclick: () => playSound(e.sound) }, icon('play')) : null, e.sound ? el('button', { onclick: async () => { await db.del('media', e.sound); e.sound = null; right(); upd(); } }, '×') : null),
+    el('h3', {}, 'Ajustes nos parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { snap(); e.set.push({ param: 'ParamMouthForm', v: 1, mode: 'set' }); right(); upd(); } }, '+'), el('button', { onclick: () => captureSet(e) }, 'Copiar dos controles'))),
+    ...setRows, !e.set.length && el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Nenhum ajuste. Use + ou copie os valores que você deixou nos controles do modo Modelar.'),
+    el('h3', {}, 'Malhas desta expressão'), el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, meshCount ? `${meshCount} peças com forma própria nesta expressão.` : 'Deforme boca, olhos, bochechas e sobrancelhas só para esta expressão.'),
+    el('button', { className: 'primary', onclick: () => editMeshes(e) }, icon('mesh'), 'Editar malhas desta expressão'),
+    el('div', { className: 'row', css: 'margin-top:12px' }, el('button', { onclick: () => { snap(); curExp = duplicateExpression(M, e); rebuild(); right(); upd(); } }, icon('copy'), 'Duplicar'), el('button', { onclick: () => deliver(new Blob([JSON.stringify(S.exp3(M, e), null, 2)], { type: 'application/json' }), slug(e.name) + '.exp3.json') }, '.exp3.json'),
+      el('button', { className: 'danger', onclick: async () => { if (await confirmBox('Apagar ' + e.name + '?', 'A expressão e as malhas dela saem do modelo. Dá para desfazer.')) { snap(); rt.expr.off(e); deleteExpression(M, e); curExp = null; rebuild(); right(); upd(); } } }, icon('trash'))));
+}
+function editMeshes(e) { editExp = e; active = e.param; values[e.param] = 1; rt.expr.clear(); mode = 'model'; tool = sel.length ? 'pts' : 'sel'; $('#area').className = ''; ui(); toast('Escolha uma peça e deforme. Toque em Concluir quando terminar.', 5000); }
+function captureSet(e) { const l = M.params.filter((p) => !p.exp && Math.abs((values[p.id] ?? p.def) - p.def) > 1e-6); if (!l.length) return toast('Todos os controles estão no padrão. Mexa neles no modo Modelar e volte.'); snap(); for (const p of l) { const s = e.set.find((x) => x.param === p.id); if (s) { s.v = values[p.id]; s.mode = 'set'; } else e.set.push({ param: p.id, v: +num(values[p.id], 3), mode: 'set' }); } right(); changed(); toast(l.length + ' ajustes copiados.'); }
+function captureKey(e, b) { b.textContent = 'Aperte uma tecla…'; const f = (k) => { k.preventDefault(); removeEventListener('keydown', f, true); if (k.key === 'Escape') return right(); const key = k.key.length === 1 ? k.key.toLowerCase() : k.key; const other = M.expressions.find((x) => x !== e && x.key === key); if (other) other.key = ''; e.key = key; right(); changed(); }; addEventListener('keydown', f, true); }
+let soundFor = null;
+function pickSound(e) { soundFor = e; $('#f-audio').click(); }
+function seqBlock() {
+  if (!M.expressions.length) return null; const byId = new Map(M.expressions.map((e) => [e.id, e]));
+  return [el('h3', {}, 'Sequência', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { snap(); M.seq.push({ id: (curExp || M.expressions[0]).id, dur: 1.5 }); right(); changed(); } }, '+ Passo'), el('button', { className: 'primary', disabled: !M.seq.length, onclick: () => { rt.expr.play(M, M.seq.filter((s) => byId.has(s.id))); } }, icon('play'), 'Tocar'))),
+    el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Uma expressão depois da outra, com as transições de cada uma. Ex.: Feliz → Surpreso → Triste → Chorando.'),
+    ...M.seq.map((s, i) => el('div', { className: 'setrow', css: 'grid-template-columns:1fr 80px 34px' }, select(M.expressions.map((e) => [e.id, e.icon + ' ' + e.name]), s.id, (v) => { s.id = v; changed(); }), el('input', { type: 'number', min: 0.2, step: 0.1, value: s.dur, onchange: (e) => { s.dur = Math.max(0.2, +e.target.value || 1); changed(); } }), el('button', { onclick: () => { snap(); M.seq.splice(i, 1); right(); changed(); } }, '×')))];
+}
+
+// ---------- física ----------
+function physPanel() {
+  const ins = [['x', 'Movimento'], ['angle', 'Inclinação']];
+  return [el('h3', {}, 'Física', select([['', '+ Grupo…'], ...Object.entries(PHYS_PRESETS).map(([k, p]) => [k, p.name])], '', (k) => { if (!k) return; snap(); addPhysics(M, k); rebuild(); rt.phys.reset(); right(); changed(); })),
+    el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Passe a caneta sobre a tela (ou arraste) para mexer a cabeça e ver o balanço. A saída de cada grupo é um parâmetro: ele precisa ter chaves nas peças (o rig automático já faz isso no cabelo).'),
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { pressed: M.auto.physics !== false, onclick: () => { M.auto.physics = M.auto.physics === false; right(); changed(); } }, 'Física ligada'), el('button', { onclick: () => rt.phys.reset() }, 'Recomeçar')),
+    ...M.physics.map((ph) => el('div', { className: 'box' },
+      el('div', { className: 'row' }, el('input', { type: 'text', value: ph.name, css: 'flex:1', onchange: (e) => { ph.name = e.target.value; changed(); } }), el('button', { pressed: ph.on !== false, onclick: () => { ph.on = ph.on === false; right(); changed(); } }, ph.on !== false ? 'Ligado' : 'Desligado')),
+      slider('Elos da corrente', ph.chain, 1, 6, 1, (v) => { ph.chain = v; }), slider('Comprimento', ph.len, 10, 200, 1, (v) => { ph.len = v; }),
+      slider('Mobilidade', ph.mobility, 0.5, 0.995, 0.005, (v) => { ph.mobility = v; }, (v) => num(v, 3)), slider('Atraso', ph.delay, 0, 1, 0.01, (v) => { ph.delay = v; }),
+      slider('Aceleração', ph.accel, 0, 3, 0.05, (v) => { ph.accel = v; }), slider('Gravidade', ph.gravity ?? 1, 0, 2, 0.05, (v) => { ph.gravity = v; }), slider('Vento', ph.wind || 0, -1, 1, 0.05, (v) => { ph.wind = v; }),
+      el('h3', {}, 'Entradas', el('button', { onclick: () => { ph.inputs.push({ param: 'ParamAngleX', w: 0.5, kind: 'x' }); right(); changed(); } }, '+')),
+      ...ph.inputs.map((i, k) => el('div', { className: 'setrow' }, select(paramOpts(), i.param, (v) => { i.param = v; changed(); }), el('input', { type: 'number', step: 0.1, value: i.w, label: 'Peso', onchange: (e) => { i.w = +e.target.value; changed(); } }), select(ins, i.kind, (v) => { i.kind = v; changed(); }), el('button', { onclick: () => { ph.inputs.splice(k, 1); right(); changed(); } }, '×'))),
+      el('h3', {}, 'Saídas', el('button', { onclick: () => { ph.outputs.push({ param: M.params[0].id, w: 1, seg: ph.chain, scale: 1 }); right(); changed(); } }, '+')),
+      ...ph.outputs.map((o, k) => el('div', { className: 'setrow' }, select(paramOpts(), o.param, (v) => { o.param = v; changed(); }), el('input', { type: 'number', step: 0.1, value: o.scale ?? 1, label: 'Escala', onchange: (e) => { o.scale = +e.target.value; changed(); } }), el('input', { type: 'number', min: 1, max: 6, value: o.seg, label: 'Elo', onchange: (e) => { o.seg = +e.target.value; changed(); } }), el('button', { onclick: () => { ph.outputs.splice(k, 1); right(); changed(); } }, '×'))),
+      el('div', { className: 'row', css: 'margin-top:10px' }, el('button', { className: 'danger', onclick: () => { snap(); M.physics = M.physics.filter((x) => x !== ph); rt.phys.reset(); right(); changed(); } }, icon('trash'), 'Apagar grupo'))))];
+}
+
+// ---------- testar: câmera, voz e áudio ----------
+let mic = null, file = null, actx = null;
+const ctxA = () => (actx ??= new AudioContext());
+function activeVoice() { if (file && !file.el.paused) return file.reader; return mic?.reader || null; }
+async function toggleMic() {
+  if (mic) { mic.stream.getTracks().forEach((t) => t.stop()); mic = null; return right(); }
+  try { const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }), an = ctxA().createAnalyser(); ctxA().createMediaStreamSource(stream).connect(an); await ctxA().resume(); mic = { stream, reader: new VoiceReader(an) }; }
+  catch { toast('O microfone está bloqueado. Permita no cadeado ao lado do endereço.', 5000); }
+  right();
+}
+function stopVoice() { if (mic) { mic.stream.getTracks().forEach((t) => t.stop()); mic = null; } if (file) file.el.pause(); }
+async function loadAudio(f) {
+  try {
+    const buf = await ctxA().decodeAudioData(await f.arrayBuffer()), a = new Audio(URL.createObjectURL(f)), an = ctxA().createAnalyser(), src = ctxA().createMediaElementSource(a); src.connect(an); an.connect(ctxA().destination);
+    if (file) URL.revokeObjectURL(file.el.src); file = { el: a, reader: new VoiceReader(an), name: f.name, peaks: peaks(buf, 400) }; a.onended = () => right(); right();
+  } catch (e) { console.error(e); toast('Não consegui abrir este áudio. Tente MP3, WAV, OGG, FLAC ou M4A.', 6000); }
+}
+function peaks(buf, n) { const d = buf.getChannelData(0), s = Math.floor(d.length / n), out = []; for (let i = 0; i < n; i++) { let m = 0; for (let j = i * s; j < (i + 1) * s; j++) m = Math.max(m, Math.abs(d[j])); out.push(m); } return out; }
+$('#f-audio').onchange = async (e) => {
+  const f = e.target.files[0]; e.target.value = ''; if (!f) return;
+  if (soundFor) { const x = soundFor; soundFor = null; const id = 'rigsnd:' + uid(); if (x.sound) await db.del('media', x.sound); await db.put('media', { id, blob: f, name: f.name }); x.sound = id; right(); changed(); return; }
+  loadAudio(f);
+};
+function meters() {
+  const m = $('#voice-meter'); if (m) m.style.transform = `scaleX(${activeVoice()?.level || 0})`;
+  const v = $('#vowel'); if (v) v.textContent = activeVoice()?.level > 0.08 ? 'Vogal: ' + activeVoice().vowel : 'Vogal: –';
+  const w = $('#wave'); if (w && file) { const g = w.getContext('2d'), W = (w.width = w.clientWidth * DPR), H = (w.height = w.clientHeight * DPR), p = file.peaks; g.fillStyle = '#c81f42'; p.forEach((x, i) => { const h = Math.max(1, x * H * 0.9); g.fillRect((i / p.length) * W, (H - h) / 2, Math.max(1, W / p.length - 0.5), h); }); const t = file.el.duration ? file.el.currentTime / file.el.duration : 0; g.fillStyle = '#221d33'; g.fillRect(t * W - 1, 0, 2, H); }
+  const s = $('#cam-st'); if (s) { const st = cam.getStatus(); s.textContent = st === 'on' ? (cam.pose.present ? 'Rosto encontrado' : 'Procurando o rosto…') : st === 'loading' ? 'Ligando…' : st === 'denied' ? 'Câmera bloqueada: permita no cadeado ao lado do endereço.' : st === 'error' ? 'A câmera falhou.' : 'Desligada'; }
+}
+function testPanel() {
+  const L = M.lipsync, T = M.tracking, on = cam.getStatus() === 'on' || cam.getStatus() === 'loading';
+  return [el('h3', {}, 'Câmera'), el('div', { className: 'row' }, el('button', { className: on ? '' : 'primary', pressed: on, onclick: async () => { if (on) cam.stopCamera(); else await cam.startCamera(); right(); } }, icon('cam'), on ? 'Desligar câmera' : 'Ligar câmera'), on && el('button', { onclick: () => toast(cam.calibrate() ? 'Rosto centralizado.' : 'Ainda não achei o rosto.') }, 'Centralizar rosto')),
+    el('p', { id: 'cam-st', className: 'soft', css: 'font-size:13px;margin-top:4px' }), el('p', { className: 'soft', css: 'font-size:12px' }, 'A imagem da câmera fica só no tablet: não é gravada nem enviada.'),
+    slider('Suavidade do movimento', T.smooth ?? 0.5, 0, 1, 0.05, (v) => { T.smooth = v; }),
+    el('h3', {}, 'Voz e boca'), el('div', { className: 'row' }, el('button', { pressed: !!mic, onclick: toggleMic }, icon('mic'), mic ? 'Microfone ligado' : 'Microfone'), el('button', { onclick: () => { soundFor = null; $('#f-audio').click(); } }, icon('music'), 'Abrir áudio'),
+      file && el('button', { onclick: () => { if (file.el.paused) { ctxA().resume(); file.el.play(); } else file.el.pause(); right(); } }, icon(file.el.paused ? 'play' : 'stop'), file.el.paused ? 'Tocar' : 'Pausar')),
+    file && el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px;overflow-wrap:anywhere' }, file.name),
+    file && el('canvas', { id: 'wave', onpointerdown: (e) => { const r = e.currentTarget.getBoundingClientRect(); if (file.el.duration) file.el.currentTime = ((e.clientX - r.left) / r.width) * file.el.duration; } }),
+    el('div', { className: 'meter' }, el('i', { id: 'voice-meter' })), el('p', { id: 'vowel', className: 'soft', css: 'font-size:12.5px' }),
+    el('div', { className: 'row', css: 'margin-top:6px' }, ...[['volume', 'Pelo volume'], ['vowel', 'Por vogais (A I U E O)']].map(([k, t]) => el('button', { pressed: L.mode === k, onclick: () => { L.mode = k; right(); changed(); } }, t))),
+    slider('Sensibilidade', L.gain ?? 1, 0.2, 3, 0.05, (v) => { L.gain = v; }), slider('Ignorar ruído abaixo de', L.gate ?? 0.02, 0, 0.1, 0.005, (v) => { L.gate = v; }, (v) => num(v, 3)),
+    slider('Suavidade da boca', L.smooth ?? 0.5, 0, 1, 0.05, (v) => { L.smooth = v; }), slider('Atrasar a boca (ms)', L.delay || 0, 0, 400, 10, (v) => { L.delay = v; }, (v) => v + ' ms'),
+    el('details', { css: 'margin-top:8px' }, el('summary', { css: 'font-weight:800;font-size:13px' }, 'Forma da boca em cada vogal'), ...'AIUEO'.split('').map((s) => { const vs = (L.vis ||= {}); vs[s] ??= { open: 0.5, form: 0 }; return el('div', { className: 'setrow', css: 'grid-template-columns:30px 1fr 1fr' }, el('b', {}, s), el('input', { type: 'number', step: 0.05, value: vs[s].open, label: 'Abertura', onchange: (e) => { vs[s].open = +e.target.value; changed(); } }), el('input', { type: 'number', step: 0.05, value: vs[s].form, label: 'Forma', onchange: (e) => { vs[s].form = +e.target.value; changed(); } })); }),
+      el('p', { className: 'soft', css: 'font-size:12px' }, 'Abertura 0 a 1; forma -1 (triste, fechada) a 1 (sorriso, larga). A vogal é estimada pelo som: serve para a boca, não é reconhecimento de fala.')),
+    el('h3', {}, 'Movimento automático'), el('div', { className: 'row' }, ...[['blink', 'Piscar'], ['breath', 'Respirar'], ['physics', 'Física']].map(([k, t]) => el('button', { pressed: M.auto[k] !== false, onclick: () => { M.auto[k] = M.auto[k] === false; right(); changed(); } }, t))),
+    M.expressions.length ? [el('h3', {}, 'Expressões'), el('div', { className: 'exps' }, M.expressions.map((x) => el('button', { pressed: rt.expr.active(x), onclick: () => { trigger(x); right(); } }, el('span', { className: 'ic' }, x.icon), x.name, x.key ? el('small', {}, x.key.toUpperCase()) : null)))] : null,
+    el('h3', {}, 'Fundo'), el('div', { className: 'row' }, ...[['grid', 'Xadrez'], ['green', 'Verde'], ['blue', 'Azul'], ['white', 'Branco']].map(([k, t]) => el('button', { pressed: bg === k, onclick: () => { bg = k; $('#area').className = k; right(); } }, t))),
+    el('details', { css: 'margin-top:14px' }, el('summary', { css: 'font-weight:800;font-size:13px' }, 'Ligações da câmera com os parâmetros'),
+      el('p', { className: 'soft', css: 'font-size:12px' }, 'Cada linha leva um sinal do rosto (entrada mín./máx.) para um parâmetro (saída mín./máx.). Inverta a saída para trocar o lado.'),
+      ...T.map.map((t, i) => el('div', { className: 'maprow' }, el('input', { type: 'checkbox', checked: t.on !== false, onchange: (e) => { t.on = e.target.checked; changed(); } }), select(Object.entries(SOURCES).map(([k, v]) => [k, v[0]]), t.src, (v) => { t.src = v; changed(); }), select(paramOpts(), t.param, (v) => { t.param = v; changed(); }),
+        el('div', { className: 'nums' }, ...[[t.in, 0], [t.in, 1], [t.out, 0], [t.out, 1]].map(([a, j]) => el('input', { type: 'number', step: 'any', value: a[j], onchange: (e) => { a[j] = +e.target.value; changed(); } }))), el('button', { css: 'grid-column:1/4;min-height:30px!important', onclick: () => { T.map.splice(i, 1); right(); changed(); } }, 'Tirar esta ligação'))),
+      el('button', { css: 'margin-top:8px', onclick: () => { T.map.push({ src: 'yaw', param: 'ParamAngleX', in: [-30, 30], out: [-30, 30], on: true }); right(); changed(); } }, '+ Ligação')),
+    el('div', { className: 'row', css: 'margin-top:16px' }, el('button', { className: 'primary', onclick: useInStudio }, icon('face'), 'Usar no Estúdio VTuber'))];
+}
+
+// ---------- exportar ----------
+async function exportMenu() {
+  const k = await ask('Exportar', (c) => [el('div', { css: 'display:grid;gap:8px;margin-top:12px' },
+    el('button', { onclick: () => c('zip') }, 'Cópia do modelo (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Tudo: peças, malhas, chaves, expressões e física. Abre de novo aqui, em outro tablet.')),
+    el('button', { onclick: () => c('png') }, 'Imagem PNG sem fundo', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'A pose de agora, no tamanho original')),
+    el('button', { onclick: () => c('cancel') }, 'Fechar')), el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:10px' }, 'O formato .moc3 do Live2D é fechado e não pode ser gerado por outros programas. As expressões saem em .exp3.json (no painel de cada uma), com os mesmos IDs de parâmetro.')]);
+  if (k === 'zip') { await saveNow(); const b = busy('Montando o arquivo…'); try { const blob = await S.exportZip(M); b.done(); await deliver(blob, slug(M.name) + '.rig.zip'); } catch (e) { b.done(); toast(e.message, 6000); } }
+  if (k === 'png') { const c = document.createElement('canvas'), k2 = Math.min(1, 4096 / Math.max(M.w, M.h)); c.width = M.w * k2; c.height = M.h * k2; const r = new RigRenderer(c); for (const [id, bmp] of await S.loadTextures(M)) { r.setTexture(id, bmp); bmp.close(); } r.draw(ev.run(shown), [k2, 0, 0, k2, 0, 0]); const blob = await new Promise((ok) => c.toBlob(ok, 'image/png')); r.destroy(); await deliver(blob, slug(M.name) + '.png'); }
+}
+async function useInStudio() { await saveNow(); settings.lastAvatar = M.id; saveSettings(); location.href = 'estudio.html'; }
+
+// ---------- teclado ----------
+addEventListener('keydown', (e) => {
+  if (!M || $('#ed').hidden || e.target.closest?.('input, textarea, select, dialog')) return;
+  const k = e.key.toLowerCase();
+  if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); return e.shiftKey ? redo() : undo(); }
+  if ((e.ctrlKey || e.metaKey) && k === 'y') { e.preventDefault(); return redo(); }
+  if ((e.ctrlKey || e.metaKey) && k === 's') { e.preventDefault(); return saveNow(); }
+  if (k === ' ') { space = true; e.preventDefault(); return; }
+  if (mode !== 'model') { const x = M.expressions.find((y) => y.key && y.key === (e.key.length === 1 ? k : e.key)); if (x) { trigger(x); if (mode !== 'model') right(); } return; }
+  const t = TOOLS.find((x) => x[3].toLowerCase() === k); if (t) { tool = t[0]; vsel.clear(); ui(); }
+  if (k === 'delete' && sel.length) { const o = prim(); if (o) removeObj(o); }
+});
+addEventListener('keyup', (e) => { if (e.key === ' ') space = false; });
+addEventListener('pagehide', () => { if (M) S.saveModel(M); });
+document.addEventListener('visibilitychange', () => { if (document.hidden && M) saveNow(); });
+
+// ---------- início ----------
+persistStorage(); offline();
+const q = new URLSearchParams(location.search).get('id');
+if (q) openModel(q); else showLib();
