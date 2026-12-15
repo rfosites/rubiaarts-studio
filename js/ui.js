@@ -32,6 +32,8 @@ export async function deliver(blob, name) { // oferece compartilhar ou baixar
   URL.revokeObjectURL(url);
 }
 export const slug = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase() || 'arte';
+// Formato do anime -> tamanho em pixels. Aceita '16:9' e afins, ou personalizado como '1000x800'.
+export function dims(f) { const m = /^(\d+)x(\d+)$/.exec(f || ''), [w, h] = m ? [+m[1], +m[2]] : { '9:16': [720, 1280], '1:1': [1080, 1080], '4:5': [1080, 1350], '4:3': [1200, 900], '21:9': [1680, 720] }[f] || [1280, 720]; return { w, h }; }
 export const day = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 export const store = { get: (k, d) => { try { return JSON.parse(localStorage.getItem('ra-' + k)) ?? d; } catch { return d; } }, set: (k, v) => localStorage.setItem('ra-' + k, JSON.stringify(v)) };
 // Marca o dia de hoje como "dia de arte".

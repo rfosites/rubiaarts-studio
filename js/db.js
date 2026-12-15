@@ -37,6 +37,11 @@ export const db = {
   get: (store, id) => tx(store, 'readonly', (s) => s.get(id)),
   all: (store) => tx(store, 'readonly', (s) => s.getAll()),
   put: (store, value) => tx(store, 'readwrite', (s) => s.put(value)),
+  putAll: async (map) => { // grava em várias gavetas numa transação só
+    const d = await open(), t = d.transaction(Object.keys(map), 'readwrite');
+    for (const [s, l] of Object.entries(map)) for (const v of l) t.objectStore(s).put(v);
+    await new Promise((ok, no) => { t.oncomplete = ok; t.onerror = t.onabort = () => no(t.error); });
+  },
   del: (store, id) => tx(store, 'readwrite', (s) => s.delete(id)),
 };
 

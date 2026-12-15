@@ -1,23 +1,51 @@
 // Arte: desenho com camadas e animação quadro a quadro.
 import { db, persistStorage } from './db.js';
-import { Doc, BRUSHES, BLENDS, newWork, newLayer, deleteWork, mk } from './engine.js';
-import { $, el, icon, toast, ask, confirmBox, deliver, slug, store, artDay, offline } from './ui.js';
+import { Doc, BRUSHES, BLENDS, newWork, newLayer, deleteWork, mk, sizeError, resizeWork } from './engine.js';
+import { $, el, icon, toast, ask, confirmBox, deliver, slug, store, artDay, offline, dims } from './ui.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const cv = $('#view'), ed = $('#ed');
 let g, doc = null, work = null, view = { s: 1, x: 0, y: 0, r: 0 }, raf = 0, playing = null, onionImg = [], openLayer = false;
-const opt = Object.assign({ tool: 'brush', brush: 'lapis', color: '#221d33', sizes: {}, opacity: 1, eraser: 40, shape: 'linha', stab: 0.35, mirror: false, grid: false, persp: false, onion: 1, finger: true, press: 1, recent: ['#221d33', '#c81f42', '#5b9be0', '#ffd23f'] }, store.get('arte', {}));
+const opt = Object.assign({ tool: 'brush', brush: 'lapis', color: '#221d33', sizes: {}, opacity: 1, eraser: 40, shape: 'linha', stab: 0.35, mirror: false, grid: false, persp: false, onion: 1, finger: true, press: 1, fast: true, recent: ['#221d33', '#c81f42', '#5b9be0', '#ffd23f'] }, store.get('arte', {}));
 const keep = () => store.set('arte', opt);
 const size = () => (opt.tool === 'eraser' ? opt.eraser : opt.sizes[opt.brush] || BRUSHES[opt.brush].def);
 const isAnim = () => work?.type === 'anim';
 
+const FPS = [6, 8, 12, 15, 24, 30];
+
 // ---------- tela ----------
-function draw() { if (!raf) raf = requestAnimationFrame(paint); }
+let whole = true, tailBox = null, painted = 0;
+function draw() { whole = true; if (!raf) raf = requestAnimationFrame(paint); } // redesenha tudo
+function drawStroke(now) { if (now && performance.now() - painted > 5) paint(); else if (!raf) raf = requestAnimationFrame(paint); } // só onde a caneta passou
+function screenBox(r, m) { // área do desenho -> pixels da tela
+  const d = devicePixelRatio, c = Math.cos(view.r) * view.s * d, s = Math.sin(view.r) * view.s * d, q = [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]].map(([x, y]) => [x * c - y * s + view.x * d, x * s + y * c + view.y * d]), X = q.map((p) => p[0]), Y = q.map((p) => p[1]);
+  return [Math.floor(Math.min(...X)) - m, Math.floor(Math.min(...Y)) - m, Math.ceil(Math.max(...X)) + m, Math.ceil(Math.max(...Y)) + m];
+}
+const join = (a, b) => (a && b ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : a || b);
 function paint() {
-  raf = 0; if (!doc) return; const d = devicePixelRatio, w = doc.w, h = doc.h;
+  cancelAnimationFrame(raf); raf = 0; if (!doc) return; painted = performance.now();
+  const areas = doc.compose(), tail = tip(), nb = tail && screenBox(tail.box, 3), all = whole || playing || !doc.live; whole = false;
+  if (all) { scene(); if (tail) drawTip(tail); tailBox = nb; return; }
+  let b = join(tailBox, nb); for (const r of areas) b = join(b, screenBox(r, 3)); tailBox = nb; if (!b) return;
+  g.setTransform(1, 0, 0, 1, 0, 0); g.save(); g.beginPath(); g.rect(b[0], b[1], b[2] - b[0], b[3] - b[1]); g.clip(); scene(); if (tail) drawTip(tail); g.restore();
+}
+// Ponta do traço: liga a linha já desenhada até a caneta, e um pouco à frente dela, para não parecer atrasada. Não entra no desenho.
+function tip() {
+  const s = doc.live; if (!opt.fast || !stroke?.raw || !s || s.shape || s.erase || doc.L.lock || doc.L.clip || !['ink', 'grain', 'round'].includes(s.b.tip)) return null;
+  const a = s.last, r = stroke.raw, H = stroke.trail, n = H.at(-1), o = H.find((q) => n.t - q.t < 30) || n, dt = n.t - o.t; let x = r.x, y = r.y;
+  if (dt > 4) { const vx = (n.x - o.x) / dt, vy = (n.y - o.y) / dt, k = Math.min(12, 22 / view.s / (Math.hypot(vx, vy) || 1)); x += vx * k; y += vy * k; }
+  const from = s.b.tip === 'ink' ? { x: a.mx ?? a.x, y: a.my ?? a.y } : a, lw = s.b.tip === 'ink' ? a.lw || doc.width(a) : doc.width(a) * 0.9, X = [from.x, a.x, r.x, x], Y = [from.y, a.y, r.y, y], m = lw / 2 + 1;
+  return { from, a, r, x, y, lw, color: s.color, op: s.opacity * (s.b.tip === 'ink' ? 1 : s.b.tip === 'grain' ? 0.5 : 0.8), box: { x: Math.min(...X) - m, y: Math.min(...Y) - m, w: Math.max(...X) - Math.min(...X) + 2 * m, h: Math.max(...Y) - Math.min(...Y) + 2 * m } };
+}
+function drawTip(t) {
+  g.save(); g.beginPath(); g.rect(0, 0, doc.w, doc.h); g.clip(); g.globalAlpha = t.op; g.strokeStyle = t.color; g.lineWidth = t.lw; g.lineCap = g.lineJoin = 'round';
+  g.beginPath(); g.moveTo(t.from.x, t.from.y); g.quadraticCurveTo(t.a.x, t.a.y, (t.a.x + t.r.x) / 2, (t.a.y + t.r.y) / 2); g.lineTo(t.r.x, t.r.y); g.lineTo(t.x, t.y); g.stroke(); g.restore();
+}
+function scene() {
+  const d = devicePixelRatio, w = doc.w, h = doc.h;
   g.setTransform(1, 0, 0, 1, 0, 0); g.globalAlpha = 1; g.fillStyle = '#8d949c'; g.fillRect(0, 0, cv.width, cv.height);
   const c = Math.cos(view.r) * view.s * d, s = Math.sin(view.r) * view.s * d; g.setTransform(c, s, -s, c, view.x * d, view.y * d);
-  g.imageSmoothingEnabled = view.s * d < 2.5; g.imageSmoothingQuality = 'medium';
+  g.imageSmoothingEnabled = view.s * d < 2.5; g.imageSmoothingQuality = view.s * d < 0.5 ? 'medium' : 'low';
   if (work.paper === 'none') { g.fillStyle = checker(); g.fillRect(0, 0, w, h); } else { g.fillStyle = work.paper; g.fillRect(0, 0, w, h); }
   if (playing) { g.drawImage(playing.imgs[playing.i], 0, 0, w, h); return; }
   for (const o of onionImg) { g.globalAlpha = o.a; g.drawImage(o.c, 0, 0, w, h); } g.globalAlpha = 1;
@@ -39,21 +67,21 @@ function handles() {
   for (const p of [...k.box, k.rot]) { g.beginPath(); g.arc(p.x, p.y, 9 * q, 0, 7); g.fillStyle = '#fff'; g.fill(); g.stroke(); }
 }
 function fit() {
-  const r = cv.getBoundingClientRect(), d = devicePixelRatio; if (!r.width) return; cv.width = r.width * d; cv.height = r.height * d;
+  rect = null;  const r = cv.getBoundingClientRect(), d = devicePixelRatio; if (!r.width) return; cv.width = r.width * d; cv.height = r.height * d;
   const s = Math.min(r.width / doc.w, r.height / doc.h) * 0.94; view = { s, r: 0, x: (r.width - doc.w * s) / 2, y: (r.height - doc.h * s) / 2 }; draw();
 }
-function keepView() { const r = cv.getBoundingClientRect(), d = devicePixelRatio; cv.width = r.width * d; cv.height = r.height * d; draw(); }
+function keepView() { rect = null; const r = cv.getBoundingClientRect(), d = devicePixelRatio; cv.width = r.width * d; cv.height = r.height * d; draw(); }
 
 // ---------- entrada: caneta, dedo e mouse ----------
 const pts = new Map(); let stroke = null, pinch = null, lasso = null, drag = null, hover = null, pen = false, tap = null;
-const spot = (e) => { const r = cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+let rect = null; const spot = (e) => { const r = rect ||= cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 function toDoc(p) { const x = p.x - view.x, y = p.y - view.y, c = Math.cos(-view.r), s = Math.sin(-view.r); return { x: (x * c - y * s) / view.s, y: (x * s + y * c) / view.s }; }
 const pressure = (e) => (e.pointerType === 'pen' ? clamp((e.pressure || 0.01) ** (1 / opt.press), 0.02, 1) : 0.6);
 const two = () => { const [a, b] = [...pts.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) || 1, r: Math.atan2(b.y - a.y, b.x - a.x) }; };
 
 function down(e) {
   if (playing) { stop(); return; }
-  cv.setPointerCapture(e.pointerId); const s = spot(e); if (e.pointerType === 'pen') { pen = true; if (pts.size) { pts.clear(); pinch = null; if (stroke) cancelStroke(); } }
+  cv.setPointerCapture(e.pointerId); rect = null; const s = spot(e); if (e.pointerType === 'pen') { pen = true; if (pts.size) { pts.clear(); pinch = null; if (stroke) cancelStroke(); } }
   pts.set(e.pointerId, s); const p = { ...toDoc(s), p: pressure(e) };
   if (e.pointerType === 'touch') {
     tap = { n: Math.max(pts.size, tap?.n || 0), t: tap?.t || performance.now(), moved: tap?.moved || false };
@@ -70,8 +98,8 @@ function down(e) {
   if (t === 'lasso') { lasso = [p]; return; }
   if (t === 'move') { if (doc.lift()) floatBar(); else toast('Esta camada está vazia.'); return draw(); }
   const erase = t === 'eraser';
-  stroke = { s: { ...p }, raw: p };
-  doc.begin({ brush: erase ? 'nanquim' : opt.brush, color: opt.color, size: size(), opacity: opt.opacity, erase, mirror: opt.mirror, shape: t === 'shape' ? opt.shape : null }, { ...p }); if (!erase) used(); draw();
+  stroke = { s: { ...p }, raw: p, trail: [{ x: p.x, y: p.y, t: e.timeStamp }], used: !erase };
+  doc.begin({ brush: erase ? 'nanquim' : opt.brush, color: opt.color, size: size(), opacity: opt.opacity, erase, mirror: opt.mirror, shape: t === 'shape' ? opt.shape : null }, { ...p }); draw();
 }
 function move(e) {
   const s = spot(e); if (!pts.has(e.pointerId)) { if (e.pointerType !== 'touch') { hover = toDoc(s); draw(); } return; }
@@ -87,11 +115,20 @@ function move(e) {
   if (drag) return dragFloat({ ...toDoc(s) });
   if (lasso) { for (const q of list) lasso.push(toDoc(spot(q))); return draw(); }
   if (!stroke) return; if (stroke.pick) return pickAt(toDoc(s));
+  if (stroke.direct) return; feed(list); drawStroke();
+}
+// Chrome entrega a caneta antes do movimento comum (pointerrawupdate): desenha na hora, sem esperar o próximo quadro.
+function raw(e) {
+  if (!opt.fast || !stroke || stroke.pick || pinch || drag || lasso || !pts.has(e.pointerId) || e.pointerType === 'touch') return;
+  const l = e.getCoalescedEvents?.() || []; stroke.direct = true; pts.set(e.pointerId, spot(e)); feed(l.length ? l : [e]); drawStroke(true);
+}
+function feed(list) {
   for (const q of list) {
     const p = { ...toDoc(spot(q)), p: pressure(q) }; stroke.raw = p; const k = doc.live?.shape ? 1 : 1 - opt.stab * 0.88; // estabilizador
     stroke.s = { x: stroke.s.x + (p.x - stroke.s.x) * k, y: stroke.s.y + (p.y - stroke.s.y) * k, p: stroke.s.p + (p.p - stroke.s.p) * Math.max(k, 0.4) }; doc.extend({ ...stroke.s });
+    stroke.trail.push({ x: p.x, y: p.y, t: q.timeStamp }); if (stroke.trail.length > 24) stroke.trail.shift();
   }
-  hover = null; draw();
+  hover = null;
 }
 function up(e) {
   if (!pts.delete(e.pointerId)) return;
@@ -99,7 +136,7 @@ function up(e) {
   if (pinch) { if (!pts.size) pinch = null; else if (!pinch.one) pinch = { one: true, v: { ...view }, ...[...pts.values()][0] }; return; }
   drag = null;
   if (lasso) { const l = lasso; lasso = null; if (l.length > 8 && doc.lift(l)) floatBar(); else toast('Faça uma volta em torno de um desenho desta camada.'); return draw(); }
-  if (stroke) { const s = stroke; stroke = null; if (s.pick) return; if (!doc.live?.shape && opt.stab > 0.05) doc.extend({ ...s.raw }); doc.end(); changed(); draw(); }
+  if (stroke) { const s = stroke; stroke = null; if (s.pick) return; if (!doc.live?.shape && opt.stab > 0.05) doc.extend({ ...s.raw }); doc.end(); if (s.used) used(); changed(); draw(); }
 }
 function cancelStroke() { stroke = null; doc.cancel(); draw(); }
 function pickAt(p) { const c = doc.pick(Math.floor(p.x), Math.floor(p.y)); if (c) setColor(c); }
@@ -142,10 +179,13 @@ async function addText(p) {
 
 // ---------- mudanças, salvamento ----------
 let saveT, dirty = false, edits = 0;
-function changed() { dirty = true; edits++; $('#saved').textContent = '…'; buttons(); clearTimeout(saveT); saveT = setTimeout(save, 900); layerThumb(); if (isAnim()) thumb(doc.frame); }
+function changed() { dirty = true; edits++; $('#saved').textContent = '…'; buttons(); clearTimeout(saveT); since ||= Date.now(); saveT = setTimeout(save, clamp(since + 15000 - Date.now(), 50, 900)); if (isAnim()) stale.add(work.frames[doc.frame]); later(); }
+// Miniaturas só quando a caneta descansa, para não travar o próximo traço.
+let since = 0, idleT; const stale = new Set();
+function later() { clearTimeout(idleT); idleT = setTimeout(async () => { if (stroke) return later(); layerThumb(); for (const f of [...stale]) { stale.delete(f); const i = work.frames.indexOf(f); if (i >= 0) await thumb(i); } }, 300); }
 async function save() {
   clearTimeout(saveT); if (!doc) return; if (stroke || doc.float) { saveT = setTimeout(save, 1500); return; }
-  const n = edits; try { await doc.flush(); if (n === edits) dirty = false; $('#saved').textContent = dirty ? '…' : 'Salvo'; } catch (e) { console.error(e); dirty = true; $('#saved').textContent = 'Não salvo'; toast('Não consegui salvar. O tablet pode estar sem espaço.', 6000); }
+  const n = edits; try { await doc.flush(); since = 0; if (n === edits) dirty = false; $('#saved').textContent = dirty ? '…' : 'Salvo'; } catch (e) { console.error(e); dirty = true; $('#saved').textContent = 'Não salvo'; toast('Não consegui salvar. O tablet pode estar sem espaço.', 6000); }
 }
 async function doUndo(back) { if (doc.float) return drop(false); const e = await (back ? doc.undo() : doc.redo()); if (!e) return toast(back ? 'Nada para desfazer' : 'Nada para refazer', 1200); if (e.key && e.f !== doc.frame && work.frames[e.f] && !e.key.startsWith('fixo')) await go(e.f); else { doc.frame = clamp(doc.frame, 0, work.frames.length - 1); await doc.ensure(doc.frame); doc.refresh(); } if (e.undo) { side(); await thumbs(); } changed(); onion(); draw(); }
 function buttons() { const u = $('#b-undo'), r = $('#b-redo'); if (u) { u.disabled = !doc.undoL.length; r.disabled = !doc.redoL.length; } }
@@ -173,7 +213,7 @@ function timeline() {
   t.replaceChildren(el('div', { className: 'row' }, el('button', { id: 'b-play', className: 'primary', onclick: () => (playing ? stop() : play()) }, icon('play'), 'Assistir'), b('left', 'Quadro anterior', () => go(doc.frame - 1)), b('right', 'Próximo quadro', () => go(doc.frame + 1)), b('plus', 'Novo quadro', () => addFrame(false), 'Novo'), b('copy', 'Duplicar quadro', () => addFrame(true), 'Duplicar'), b('trash', 'Apagar quadro', delFrame),
     el('button', { onclick: () => hold(-1), label: 'Segurar menos' }, '−'), el('b', { id: 'f-hold' }), el('button', { onclick: () => hold(1), label: 'Segurar mais' }, '+'), b('undo', 'Mover quadro para trás', () => shift(-1)), b('redo', 'Mover quadro para frente', () => shift(1)),
     el('button', { pressed: opt.onion, onclick: (e) => { opt.onion = (opt.onion + 1) % 4; keep(); e.currentTarget.setAttribute('aria-pressed', !!opt.onion); e.currentTarget.lastChild.textContent = opt.onion ? 'Papel vegetal ' + opt.onion : 'Papel vegetal'; onion().then(draw); } }, icon('onion'), opt.onion ? 'Papel vegetal ' + opt.onion : 'Papel vegetal'),
-    el('select', { css: 'width:auto;min-height:40px;padding:4px 8px', onchange: (e) => { work.fps = +e.target.value; frameInfo(); changed(); } }, [6, 8, 12, 24].map((n) => el('option', { value: n, selected: n === work.fps }, n + ' por segundo'))), el('span', { id: 'f-info', className: 'soft' })),
+    el('select', { css: 'width:auto;min-height:40px;padding:4px 8px', onchange: (e) => { work.fps = +e.target.value; frameInfo(); changed(); } }, FPS.map((n) => el('option', { value: n, selected: n === work.fps }, n + ' por segundo'))), el('span', { id: 'f-info', className: 'soft' })),
   el('div', { id: 'frames' }, work.frames.map((f, i) => el('button', { className: 'fr' + (i === doc.frame ? ' on' : ''), onclick: () => go(i), label: 'Quadro ' + (i + 1) }, mk(8, 8), el('span', {}, i + 1 + (f.hold > 1 ? ' ×' + f.hold : '')))))); frameInfo();
 }
 async function play() {
@@ -243,11 +283,11 @@ function chrome() {
     el('label', { className: 'vs' }, 'Opacidade', el('input', { id: 's-op', type: 'range', min: 0.05, max: 1, step: 0.01, oninput: (e) => { opt.opacity = +e.target.value; sliders(); }, onchange: keep }), el('span', { id: 'n-op' })));
   $('#top').replaceChildren(el('button', { label: 'Voltar', onclick: leave }, icon('left')), el('input', { type: 'text', value: work.name, label: 'Nome do trabalho', maxLength: 40, oninput: (e) => { work.name = e.target.value.trim() || 'Sem título'; changed(); } }), el('span', { id: 'saved' }, 'Salvo'),
     el('button', { id: 'b-undo', label: 'Desfazer', onclick: () => doUndo(true) }, icon('undo')), el('button', { id: 'b-redo', label: 'Refazer', onclick: () => doUndo(false) }, icon('redo')), el('button', { label: 'Ajustar à tela', onclick: fit }, icon('full')), el('span', { className: 'sp' }),
-    el('button', { onclick: () => { const n = !ed.classList.contains('open'); if (innerWidth > 820) ed.classList.toggle('focus'); else ed.classList.toggle('open', n); requestAnimationFrame(keepView); }, label: 'Mostrar ou esconder painéis' }, icon('layers')), el('button', { onclick: settings }, icon('gear'), 'Guias'), el('button', { onclick: () => $('#f-img').click() }, icon('plus'), 'Imagem'), el('button', { className: 'primary', onclick: exportMenu }, icon('export'), 'Exportar')); buttons(); sliders();
+    el('button', { onclick: () => { const n = !ed.classList.contains('open'); if (innerWidth > 820) ed.classList.toggle('focus'); else ed.classList.toggle('open', n); requestAnimationFrame(keepView); }, label: 'Mostrar ou esconder painéis' }, icon('layers')), !work.cut && !work.vt && el('button', { onclick: resizeMenu, label: 'Mudar o tamanho' }, `${work.w} x ${work.h}`), el('button', { onclick: settings }, icon('gear'), 'Guias'), el('button', { onclick: () => $('#f-img').click() }, icon('plus'), 'Imagem'), el('button', { className: 'primary', onclick: exportMenu }, icon('export'), 'Exportar')); buttons(); sliders();
 }
 function settings() {
   return ask('Guias e caneta', (c) => { const t = (k, n, f) => el('button', { pressed: opt[k], onclick: (e) => { opt[k] = !opt[k]; keep(); e.currentTarget.setAttribute('aria-pressed', opt[k]); f?.(); draw(); } }, n), r = (k, n, a, b) => el('label', { className: 'f' }, n, el('input', { type: 'range', min: a, max: b, step: 0.05, value: opt[k], css: 'width:100%', oninput: (e) => { opt[k] = +e.target.value; keep(); } }));
-    return [el('div', { className: 'row' }, t('mirror', 'Simetria'), t('grid', 'Regra dos terços'), t('persp', 'Perspectiva de 2 pontos'), t('finger', 'Desenhar com o dedo')), r('stab', 'Estabilizador do traço', 0, 1), r('press', 'Leveza da caneta (mais = não precisa apertar)', 0.4, 2.5),
+    return [el('div', { className: 'row' }, t('mirror', 'Simetria'), t('grid', 'Regra dos terços'), t('persp', 'Perspectiva de 2 pontos'), t('finger', 'Desenhar com o dedo'), t('fast', 'Caneta sem atraso', () => toast('Feche e abra o desenho para valer por completo. Desligue só se a tela piscar.', 5000))), r('stab', 'Estabilizador do traço', 0, 1), r('press', 'Leveza da caneta (mais = não precisa apertar)', 0.4, 2.5),
       el('label', { className: 'f' }, 'Papel', el('div', { className: 'row', css: 'margin-top:6px' }, [['#ffffff', 'Branco'], ['#f5ecd9', 'Creme'], ['#8d94a0', 'Cinza'], ['#221d33', 'Escuro'], ['none', 'Transparente']].map(([v, n]) => el('button', { onclick: () => { work.paper = v; changed(); draw(); thumbs(); } }, n)))),
       el('p', { className: 'soft', css: 'margin-top:14px;font-size:14px' }, 'Gestos: dois dedos movem, giram e dão zoom. Toque com dois dedos desfaz, com três refaz. Com a S Pen, o botão lateral pega a cor do desenho.'), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c() }, 'Pronto'))]; });
 }
@@ -264,7 +304,7 @@ async function exportMenu() {
     if (k === 'psd') { say('Montando o PSD…'); await doc.ensure(doc.frame); const a = await psd(), kids = work.layers.map((L, i) => ({ name: L.name, opacity: L.opacity, hidden: !L.visible, clipping: !!L.clip, blendMode: PB[L.blend], canvas: doc.peek(doc.key(doc.frame, i)) || undefined })); if (work.paper !== 'none') { const p = mk(doc.w, doc.h), q = p.getContext('2d'); q.fillStyle = work.paper; q.fillRect(0, 0, doc.w, doc.h); kids.unshift({ name: 'Papel', canvas: p }); } const buf = a.writePsd({ width: doc.w, height: doc.h, children: kids, canvas: await doc.render(doc.frame) }); say(); return await deliver(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), name + '.psd'); }
     if (k === 'vt') return await toVtuber();
     if (k === 'zip') { const { zipSync } = await import('../vendor/fflate.js'), files = {}; for (let i = 0; i < work.frames.length; i++) { say(`Quadro ${i + 1}/${work.frames.length}`); files[`${name}-${String(i + 1).padStart(3, '0')}.png`] = new Uint8Array(await (await png(await doc.render(i, { paper: work.paper !== 'none' }))).arrayBuffer()); doc.evict(); } say(); return await deliver(new Blob([zipSync(files, { level: 0 })], { type: 'application/zip' }), name + '.zip'); }
-    const frames = [], w = k === 'gif' ? Math.min(doc.w, 560) : Math.min(doc.w, doc.w > doc.h ? 1920 : 1080); for (let i = 0; i < work.frames.length; i++) { say(`Quadro ${i + 1}/${work.frames.length}`); const c = await doc.render(i, { w: Math.round(w / 2) * 2 }); if (work.paper === 'none') { const q = c.getContext('2d'); q.globalCompositeOperation = 'destination-over'; q.fillStyle = '#fff'; q.fillRect(0, 0, c.width, c.height); } frames.push({ canvas: c, ms: 1000 / work.fps * work.frames[i].hold }); doc.evict(); }
+    const frames = [], lo = Math.max(doc.w, doc.h), sh = Math.min(doc.w, doc.h), w = Math.max(2, doc.w * (k === 'gif' ? Math.min(1, 560 / doc.w, 800 / doc.h) : Math.min(1, 1920 / lo, 1080 / sh))); for (let i = 0; i < work.frames.length; i++) { say(`Quadro ${i + 1}/${work.frames.length}`); const c = await doc.render(i, { w: Math.round(w / 2) * 2 }); if (work.paper === 'none') { const q = c.getContext('2d'); q.globalCompositeOperation = 'destination-over'; q.fillStyle = '#fff'; q.fillRect(0, 0, c.width, c.height); } frames.push({ canvas: c, ms: 1000 / work.fps * work.frames[i].hold }); doc.evict(); }
     if (k === 'gif') { say('Montando o GIF…'); await new Promise((r) => setTimeout(r, 30)); const { makeGif } = await import('./gif.js'); const b = makeGif(frames); say(); return await deliver(b, name + '.gif'); }
     say('Gerando o vídeo…'); const b = await filmFrames(frames); say(); await deliver(b, name + (b.type.includes('mp4') ? '.mp4' : '.webm'));
   } catch (e) { console.error(e); toast('Não consegui exportar. ' + (e.message || ''), 6000); } finally { say(); doc.ensure(doc.frame).then(() => { doc.refresh(); draw(); }); }
@@ -272,7 +312,7 @@ async function exportMenu() {
 async function filmFrames(frames) {
   const { canFilm, makeFilm } = await import('./film.js'); if (!canFilm()) throw new Error('Abra pelo Chrome atualizado para gerar vídeo.');
   const c = mk(frames[0].canvas.width, Math.round(frames[0].canvas.height / 2) * 2), q = c.getContext('2d'), total = frames.reduce((a, f) => a + f.ms, 0), loops = Math.max(1, Math.ceil(3000 / total)); // repete até ter 3 segundos
-  return makeFilm({ canvas: c, seconds: total * loops / 1000, fps: 24, onProgress: (p) => { $('#hint').textContent = `Gerando o vídeo ${Math.round(p * 100)}%`; }, draw: (t) => { let k = (t * 1000 + 0.5) % total, i = 0; while (k >= frames[i].ms && i < frames.length - 1) k -= frames[i++].ms; q.drawImage(frames[i].canvas, 0, 0, c.width, c.height); } });
+  return makeFilm({ canvas: c, seconds: total * loops / 1000, fps: work.fps % 15 ? 24 : 30, onProgress: (p) => { $('#hint').textContent = `Gerando o vídeo ${Math.round(p * 100)}%`; }, draw: (t) => { let k = (t * 1000 + 0.5) % total, i = 0; while (k >= frames[i].ms && i < frames.length - 1) k -= frames[i++].ms; q.drawImage(frames[i].canvas, 0, 0, c.width, c.height); } });
 }
 async function toVtuber() {
   await doc.ensure(0); const layers = {}; for (const [i, L] of work.layers.entries()) { const c = L.slot && doc.peek(doc.key(0, i)); if (!c) continue; const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height); let any = false; for (let k = 3; k < data.length; k += 64) if (data[k]) { any = true; break; } if (any) layers[L.slot] = await new Promise((ok) => c.toBlob(ok, 'image/png')); }
@@ -296,8 +336,8 @@ async function fromPsd(p, name) {
 let back = 'arte.html';
 async function leave() { if (doc.float) drop(true); await save(); if (dirty && !await confirmBox('Sair sem salvar?', 'O último desenho não foi salvo.', 'Sair mesmo assim')) return; location.href = back; }
 async function open(w) {
-  opt.tool = 'brush'; work = w; document.body.classList.add('editing'); $('#start').hidden = true; ed.hidden = false; g = cv.getContext('2d', { alpha: false, desynchronized: true }); doc = new Doc(w); hsv = toHsv(opt.color); chrome(); await doc.purge(); if (w.start != null) doc.layer = w.start; await doc.ensure(0); timeline(); side(); doc.refresh(); fit();
-  cv.onpointerdown = down; cv.onpointermove = move; cv.onpointerup = cv.onpointercancel = up; cv.onpointerleave = () => { hover = null; draw(); };
+  opt.tool = 'brush'; work = w; document.body.classList.add('editing'); $('#start').hidden = true; ed.hidden = false; g = cv.getContext('2d', { alpha: false, desynchronized: opt.fast }); doc = new Doc(w); hsv = toHsv(opt.color); chrome(); await doc.purge(); if (w.start != null) doc.layer = w.start; await doc.ensure(0); timeline(); side(); doc.refresh(); fit();
+  cv.onpointerdown = down; cv.onpointermove = move; cv.addEventListener('pointerrawupdate', raw); cv.onpointerup = cv.onpointercancel = up; cv.onpointerleave = () => { hover = null; draw(); };
   cv.addEventListener('wheel', (e) => { e.preventDefault(); const p = spot(e), k = e.deltaY < 0 ? 1.12 : 0.89; view = { ...view, s: view.s * k, x: p.x - (p.x - view.x) * k, y: p.y - (p.y - view.y) * k }; draw(); }, { passive: false }); cv.oncontextmenu = (e) => e.preventDefault();
   addEventListener('resize', () => requestAnimationFrame(keepView)); document.addEventListener('visibilitychange', () => { if (document.hidden && dirty) save(); }); addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
   addEventListener('keydown', (e) => { if (e.target.matches('input,textarea,select') || document.querySelector('dialog[open]')) return; const k = e.key.toLowerCase(); if ((e.ctrlKey || e.metaKey) && k === 'z') { e.preventDefault(); doUndo(!e.shiftKey); } else if ((e.ctrlKey || e.metaKey) && k === 'y') doUndo(false); else if (k === 'b') setTool('brush'); else if (k === 'e') setTool('eraser'); else if (k === 'g') setTool('fill'); else if (k === 'i') setTool('pick'); else if (k === 'l') setTool('lasso'); else if (k === 'v') setTool('move'); else if (k === ' ' && isAnim()) { e.preventDefault(); playing ? stop() : play(); } else if (k === 'arrowleft' && isAnim()) go(doc.frame - 1); else if (k === 'arrowright' && isAnim()) go(doc.frame + 1); else if (k === '[' || k === ']') { const v = clamp(Math.round(size() * (k === ']' ? 1.15 : 0.87)) + (k === ']' ? 1 : 0), 1, 306); if (opt.tool === 'eraser') opt.eraser = v; else opt.sizes[opt.brush] = v; sliders(); draw(); } });
@@ -308,19 +348,45 @@ async function vtWork() { // molde para desenhar uma personagem de VTuber
   const w = newWork({ name: 'Minha VTuber', w: 1000, h: 1500, paper: '#ffffff', layers: [newLayer('Molde (apague no fim)', { opacity: 0.25, locked: true }), ...VT.map(([slot, name]) => newLayer(name, { slot }))] }); w.vt = true; w.start = 3; const { Character, DEFAULT_CONFIG } = await import('./character.js'), d = new Doc(w), k = d.key(0, 0); new Character({ config: { ...DEFAULT_CONFIG, acc: [] } }).draw(d.own(k).getContext('2d')); d.touch(k); await d.flush(); return w;
 }
 export const ANIME_LAYERS = () => [newLayer('Fundo', { fixed: true }), newLayer('Esboço (layout)', { opacity: 0.4 }), newLayer('Cor (shiage)'), newLayer('Sombra', { clip: true, blend: 'multiply', opacity: 0.6 }), newLayer('Linha (genga e douga)'), newLayer('Frente (book)', { fixed: true })];
+// ---------- tamanho personalizado ----------
+const SIZES = [['Full HD deitado', 1920, 1080], ['HD deitado', 1280, 720], ['4K deitado', 3840, 2160], ['Reels, TikTok e Stories', 1080, 1920], ['Post quadrado', 1080, 1080], ['Post em pé', 1080, 1350], ['Cinema', 2048, 858], ['Capa do YouTube', 1280, 720], ['Banner do YouTube', 2560, 1440], ['Foto de perfil', 800, 800], ['Figurinha', 512, 512], ['Papel A4 para imprimir', 2480, 3508], ['Papel A5 para imprimir', 1748, 2480], ['Página de mangá B5', 2079, 2953], ['Tela do Tab S7', 2560, 1600]];
+const CM = 300 / 2.54; // centímetros em 300 pontos por polegada, qualidade de impressão
+function sizeBox(type, W, H) { // campos de tamanho; get() devolve { w, h } em pixels, ou null se não servir
+  let w = W, h = H, unit = 'px'; const kind = () => (typeof type === 'function' ? type() : type), show = (v) => (unit === 'px' ? v : +(v / CM).toFixed(2)), num = (f) => el('input', { type: 'number', inputMode: 'decimal', min: 1, step: 'any', oninput: (e) => { const v = +e.target.value; f(Math.round(unit === 'px' ? v : v * CM) || 0); model.value = ''; upd(); } });
+  const a = num((v) => { w = v; }), b = num((v) => { h = v; }), box = el('div', { className: 'paper' }), msg = el('p', { className: 'soft', role: 'status', css: 'font-size:14px;margin-top:8px;min-height:42px' });
+  const model = el('select', { onchange: (e) => { const s = SIZES[e.target.value]; if (s && e.target.value !== '') { [, w, h] = s; fill(); } } }, el('option', { value: '' }, 'Do meu jeito'), SIZES.map(([n, x, y], i) => el('option', { value: i }, `${n} (${x} x ${y})`)));
+  const un = el('select', { onchange: (e) => { unit = e.target.value; fill(); } }, el('option', { value: 'px' }, 'Pixels'), el('option', { value: 'cm' }, 'Centímetros (300 dpi)'));
+  const upd = () => { const er = sizeError(w, h, kind()), k = 84 / Math.max(w, h, 1); box.style.width = Math.max(4, w * k) + 'px'; box.style.height = Math.max(4, h * k) + 'px'; msg.textContent = er || `${w} x ${h} pixels.` + (w * h > (kind() === 'anim' ? 2.1e6 : 9e6) ? ' Tamanho pesado: use menos camadas para o tablet continuar rápido.' : ''); msg.style.color = er ? 'var(--ruby)' : ''; };
+  const fill = () => { a.value = show(w); b.value = show(h); upd(); }; fill();
+  return { upd, get: () => { const er = sizeError(w, h, kind()); if (er) toast(er, 5000); return er ? null : { w, h }; }, ui: [el('label', { className: 'f' }, 'Modelo', model), el('div', { className: 'size' }, el('label', { className: 'f' }, 'Largura', a), el('button', { label: 'Trocar largura e altura', onclick: () => { [w, h] = [h, w]; model.value = ''; fill(); } }, '⇄'), el('label', { className: 'f' }, 'Altura', b), el('div', { className: 'prev' }, box)), el('label', { className: 'f' }, 'Medida', un), msg] };
+}
+async function customWork() {
+  const last = store.get('tamanho', { type: 'draw', w: 1920, h: 1080, fps: 12, paper: '#ffffff' });
+  const r = await ask('Tamanho personalizado', (c) => {
+    const n = el('input', { type: 'text', maxLength: 40, placeholder: 'Meu desenho' }), ty = el('select', { onchange: () => { f.hidden = ty.value !== 'anim'; s.upd(); } }, el('option', { value: 'draw', selected: last.type === 'draw' }, 'Desenho'), el('option', { value: 'anim', selected: last.type === 'anim' }, 'Animação')), fps = el('select', {}, FPS.map((x) => el('option', { value: x, selected: x === last.fps }, x + ' quadros por segundo'))), f = el('label', { className: 'f', hidden: last.type !== 'anim' }, 'Velocidade', fps);
+    const pa = el('select', {}, [['#ffffff', 'Branco'], ['#f5ecd9', 'Creme'], ['#8d94a0', 'Cinza'], ['#221d33', 'Escuro'], ['none', 'Transparente']].map(([v, t]) => el('option', { value: v, selected: v === last.paper }, t))), s = sizeBox(() => ty.value, last.w, last.h);
+    return [el('label', { className: 'f' }, 'Nome', n), el('label', { className: 'f' }, 'O que vai fazer?', ty), ...s.ui, f, el('label', { className: 'f' }, 'Papel', pa), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => { const z = s.get(); if (z) c({ ...z, type: ty.value, fps: +fps.value, paper: pa.value, name: n.value.trim() }); } }, 'Criar'), el('button', { onclick: () => c() }, 'Cancelar'))];
+  }); if (!r) return null;
+  const { name, ...keepIt } = r; store.set('tamanho', keepIt); return newWork({ ...r, name: name || (r.type === 'anim' ? 'Animação' : 'Desenho') });
+}
+async function resizeMenu() {
+  if (doc.float) drop(true); const r = await ask('Mudar o tamanho', (c) => { const s = sizeBox(work.type, work.w, work.h), m = el('select', {}, el('option', { value: 'tudo' }, 'Aumentar ou diminuir o desenho junto'), el('option', { value: 'folha' }, 'Mudar só a folha')); return [...s.ui, el('label', { className: 'f' }, 'O que muda?', m), el('p', { className: 'soft', css: 'font-size:14px;margin-top:8px' }, 'O desenho nunca estica torto. Se a folha ficar menor que ele, o que sobrar para fora é cortado. Depois de mudar, não dá para desfazer.'), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => { const z = s.get(); if (z) c({ ...z, scale: m.value === 'tudo' }); } }, 'Mudar tamanho'), el('button', { onclick: () => c() }, 'Cancelar'))]; });
+  if (!r || (r.w === work.w && r.h === work.h)) return; const h = $('#hint'); h.hidden = false;
+  try { h.textContent = 'Salvando…'; await save(); if (dirty) throw new Error('O desenho atual não foi salvo.'); await doc.purge(); await resizeWork(work, r.w, r.h, r.scale, (i, n) => { h.textContent = `Mudando o tamanho ${i}/${n}`; }); location.reload(); } catch (e) { console.error(e); h.hidden = true; toast('Não consegui mudar o tamanho. Seu desenho continua como estava.', 6000); }
+}
 const PRESETS = [['Ilustração', 'Deitada, 1920 x 1080', () => newWork({ name: 'Ilustração' })], ['Retrato', 'Em pé, 1440 x 1920', () => newWork({ name: 'Retrato', w: 1440, h: 1920 })], ['Quadrado', 'Para perfil e posts, 1600 x 1600', () => newWork({ name: 'Post', w: 1600, h: 1600 })], ['Página de mangá', '1400 x 2000', () => newWork({ name: 'Página de mangá', w: 1400, h: 2000, layers: [newLayer('Nome (rascunho)'), newLayer('Quadros'), newLayer('Arte-final'), newLayer('Retícula', { blend: 'multiply' }), newLayer('Balões')] })],
   ['Animação', '1280 x 720, 12 quadros por segundo', () => newWork({ type: 'anim', name: 'Animação', w: 1280, h: 720 })], ['Animação em pé', 'Para Reels e TikTok, 720 x 1280', () => newWork({ type: 'anim', name: 'Animação', w: 720, h: 1280 })], ['Corte de anime', 'Camadas de estúdio japonês, 1280 x 720', () => { const w = newWork({ type: 'anim', name: 'Corte', w: 1280, h: 720, layers: ANIME_LAYERS() }); w.start = 4; return w; }], ['Personagem VTuber', 'Camadas prontas para o Estúdio', vtWork]];
 async function create(fn) { const w = await fn(); await db.put('works', w); location.href = 'arte.html?id=' + w.id; }
 async function startPage() {
   const list = (await db.all('works')).filter((w) => !w.cut).sort((a, b) => b.updated - a.updated), s = $('#start'); s.hidden = false;
-  s.replaceChildren(el('div', { className: 'bar' }, el('a', { className: 'btn', href: 'index.html' }, icon('home'), 'Início'), el('h1', {}, 'Arte')), el('div', { className: 'wrap' }, el('h2', {}, 'Começar algo novo'), el('div', { className: 'new' }, PRESETS.map(([n, d, f]) => el('button', { onclick: () => create(f) }, n, el('small', {}, d))), el('button', { onclick: () => $('#f-img').click() }, 'Abrir PSD', el('small', {}, 'Continuar algo do Clip Studio ou Photoshop'))),
-    el('h2', {}, 'Meus trabalhos'), list.length ? el('div', { className: 'works', css: 'margin-top:14px' }, list.map((w) => el('div', { className: 'work' }, el('a', { className: 'btn', href: 'arte.html?id=' + w.id }, el('img', { className: 'pic', src: w.thumb || 'icons/icon-192.png', alt: '' }), el('span', { className: 'cap' }, w.name, el('small', {}, w.type === 'anim' ? w.frames.length + ' quadros' : `${w.w} x ${w.h}`))), el('button', { className: 'danger', css: 'width:100%;margin-top:6px', onclick: async () => { if (await confirmBox('Apagar ' + w.name + '?', 'Não dá para desfazer.')) { await deleteWork(w); startPage(); } } }, 'Apagar')))) : el('p', { className: 'soft', css: 'margin-top:8px' }, 'Nada por aqui ainda. Escolha um formato acima.')));
+  s.replaceChildren(el('div', { className: 'bar' }, el('a', { className: 'btn', href: 'index.html' }, icon('home'), 'Início'), el('h1', {}, 'Arte')), el('div', { className: 'wrap' }, el('h2', {}, 'Começar algo novo'), el('div', { className: 'new' }, el('button', { className: 'primary', onclick: async () => { const w = await customWork(); if (w) create(() => w); } }, 'Personalizado', el('small', { css: 'color:inherit' }, 'Você escolhe o tamanho, em pixels ou centímetros')), PRESETS.map(([n, d, f]) => el('button', { onclick: () => create(f) }, n, el('small', {}, d))), el('button', { onclick: () => $('#f-img').click() }, 'Abrir PSD', el('small', {}, 'Continuar algo do Clip Studio ou Photoshop'))),
+    el('h2', {}, 'Meus trabalhos'), list.length ? el('div', { className: 'works', css: 'margin-top:14px' }, list.map((w) => el('div', { className: 'work' }, el('a', { className: 'btn', href: 'arte.html?id=' + w.id }, el('img', { className: 'pic', src: w.thumb || 'icons/icon-192.png', alt: '' }), el('span', { className: 'cap' }, w.name, el('small', {}, w.type === 'anim' ? `${w.frames.length} quadros, ${w.w} x ${w.h}` : `${w.w} x ${w.h}`))), el('button', { className: 'danger', css: 'width:100%;margin-top:6px', onclick: async () => { if (await confirmBox('Apagar ' + w.name + '?', 'Não dá para desfazer.')) { await deleteWork(w); startPage(); } } }, 'Apagar')))) : el('p', { className: 'soft', css: 'margin-top:8px' }, 'Nada por aqui ainda. Escolha um formato acima.')));
 }
 async function boot() {
   persistStorage(); offline(); const q = new URLSearchParams(location.search);
   if (q.get('cut')) { // veio do Kemono Studio: projeto.corte.tipo
-    const [pid, cid, kind] = q.get('cut').split('.'), p = await db.get('projects', pid), c = p?.cuts.find((x) => x.id === cid); if (c) { back = 'kemono.html?p=' + pid + '&aba=' + (kind === 'anim' ? 'producao' : 'storyboard'); const field = kind === 'anim' ? 'animId' : 'boardId'; let w = c[field] && await db.get('works', c[field]); const tall = p.format === '9:16', n = p.cuts.indexOf(c) + 1;
-      if (!w) { const dim = tall ? { w: 720, h: 1280 } : { w: 1280, h: 720 }; w = kind === 'anim' ? newWork({ type: 'anim', name: `Corte ${n}`, fps: 12, ...dim, layers: ANIME_LAYERS() }) : newWork({ name: `Quadro ${n}`, ...dim, layers: [newLayer('Esboço'), newLayer('Linha')] }); w.cut = pid + '.' + cid; if (kind === 'anim') { w.start = 1; const b = c.boardId && await db.get('works', c.boardId); if (b) { const im = await new Doc(b).render(0, { paper: false }), d = new Doc(w), k = d.key(0, 1); d.own(k).getContext('2d').drawImage(im, 0, 0, w.w, w.h); d.touch(k); await d.flush(); } } await db.put('works', w); c[field] = w.id; await db.put('projects', p); } return open(w); }
+    const [pid, cid, kind] = q.get('cut').split('.'), p = await db.get('projects', pid), c = p?.cuts.find((x) => x.id === cid); if (c) { back = 'kemono.html?p=' + pid + '&aba=' + (kind === 'anim' ? 'producao' : 'storyboard'); const field = kind === 'anim' ? 'animId' : 'boardId'; let w = c[field] && await db.get('works', c[field]); const dim = dims(p.format), n = p.cuts.indexOf(c) + 1;
+      if (!w) { w = kind === 'anim' ? newWork({ type: 'anim', name: `Corte ${n}`, fps: 12, ...dim, layers: ANIME_LAYERS() }) : newWork({ name: `Quadro ${n}`, ...dim, layers: [newLayer('Esboço'), newLayer('Linha')] }); w.cut = pid + '.' + cid; if (kind === 'anim') { w.start = 1; const b = c.boardId && await db.get('works', c.boardId); if (b) { const im = await new Doc(b).render(0, { paper: false }), d = new Doc(w), k = d.key(0, 1); d.own(k).getContext('2d').drawImage(im, 0, 0, w.w, w.h); d.touch(k); await d.flush(); } } await db.put('works', w); c[field] = w.id; await db.put('projects', p); } return open(w); }
   }
   if (q.get('char')) { const [pid, cid] = q.get('char').split('.'), p = await db.get('projects', pid), c = p?.chars.find((x) => x.id === cid); if (c) { back = 'kemono.html?p=' + pid + '&aba=personagens'; let w = c.workId && await db.get('works', c.workId); if (!w) { w = newWork({ name: 'Ficha: ' + (c.name || 'personagem'), w: 1920, h: 1080, layers: [newLayer('Esboço'), newLayer('Cor'), newLayer('Linha')] }); w.cut = pid + '.' + cid; await db.put('works', w); c.workId = w.id; await db.put('projects', p); } return open(w); } }
   if (q.get('treino')) { const { practice } = await import('./pratica.js'), w = await practice(q.get('treino')); if (w) { history.replaceState(null, '', 'arte.html?id=' + w.id + '&de=aula'); back = 'aprender.html?aula=' + q.get('treino'); return open(w); } }
