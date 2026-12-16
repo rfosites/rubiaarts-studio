@@ -139,3 +139,34 @@ export function mirrorMotion(m, mo) {
   for (const [id, l] of Object.entries(mo.tracks)) { const p = m.params.find((q) => q.id === id), to = swap(id); out[to] = l.map(([t, v]) => [t, NEG.has(id) && p ? p.def - (v - p.def) : v]); }
   return out;
 }
+
+// ---------- bordas: vértices que estão na borda da malha (aresta usada por um triângulo só) ----------
+export function boundaryVerts(mesh) {
+  const c = new Map(), key = (a, b) => (a < b ? a + ',' + b : b + ',' + a), t = mesh.tris;
+  for (let i = 0; i < t.length; i += 3) for (const [a, b] of [[t[i], t[i + 1]], [t[i + 1], t[i + 2]], [t[i + 2], t[i]]]) c.set(key(a, b), (c.get(key(a, b)) || 0) + 1);
+  const out = new Set(); for (const [k, n] of c) if (n === 1) for (const v of k.split(',')) out.add(+v); return out;
+}
+// ---------- ArtPath: malha em faixa ao longo de um traço ----------
+// pts: [[x, y], ...] no modelo; devolve verts (pares: lado esquerdo, lado direito) e triângulos.
+export function pathStrip(pts, width) {
+  const h = width / 2, l = [pts[0]]; for (const q of pts.slice(1)) if (Math.hypot(q[0] - l[l.length - 1][0], q[1] - l[l.length - 1][1]) >= Math.max(6, width * 0.6)) l.push(q);
+  if (l.length < 2) l.push([pts[pts.length - 1][0] + 1, pts[pts.length - 1][1]]);
+  const dirAt = (i) => { const a = l[Math.max(0, i - 1)], b = l[Math.min(l.length - 1, i + 1)], d = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1; return [(b[0] - a[0]) / d, (b[1] - a[1]) / d]; };
+  const ext = l.map((q, i) => { const [dx, dy] = dirAt(i); return i === 0 ? [q[0] - dx * h, q[1] - dy * h] : i === l.length - 1 ? [q[0] + dx * h, q[1] + dy * h] : q; });
+  const verts = [], tris = [];
+  ext.forEach((q, i) => { const [dx, dy] = dirAt(i); verts.push(q[0] - dy * h, q[1] + dx * h, q[0] + dy * h, q[1] - dx * h); });
+  for (let i = 0; i < ext.length - 1; i++) { const a = i * 2; tris.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  return { verts, tris, spine: l };
+}
+// ---------- timeline: interpolação por keyframe (k[2]: 'l' linear, 's' suave, 'c' degrau) ----------
+export function sampleTrack(l, t) {
+  let i = 0; while (i < l.length - 1 && l[i + 1][0] <= t) i++; const a = l[i], b = l[i + 1]; if (!b || t <= a[0]) return a[1];
+  let u = (t - a[0]) / (b[0] - a[0] || 1); if (a[2] === 's') u = u * u * (3 - 2 * u); else if (a[2] === 'c') u = 0; return a[1] + (b[1] - a[1]) * u;
+}
+export function setInterp(l, t0, t1, k) { for (const x of l) if (x[0] >= t0 - 1e-6 && x[0] <= t1 + 1e-6) { if (k === 'l') x.length = 2; else x[2] = k; } }
+// Segmentos .motion3.json: 0 linear, 1 bézier, 2 degrau.
+export function motion3Segments(l) {
+  const seg = [l[0][0], l[0][1]];
+  for (let i = 1; i < l.length; i++) { const a = l[i - 1], b = l[i], d = (b[0] - a[0]) / 3; if (a[2] === 's') seg.push(1, a[0] + d, a[1], b[0] - d, b[1], b[0], b[1]); else if (a[2] === 'c') seg.push(2, b[0], b[1]); else seg.push(0, b[0], b[1]); }
+  return seg;
+}

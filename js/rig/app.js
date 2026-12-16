@@ -16,13 +16,13 @@ import * as K from './keywords.js';
 import { rigObject, MOTIONS } from './objrig.js';
 import { perf } from '../perf.js';
 import * as A from './advanced.js';
-import { INTERP, gluePairs } from './engine.js';
+import { INTERP, gluePairs, autoSkin } from './engine.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
 let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
 let view = { x: 0, y: 0, k: 1 }, mode = 'model', tool = 'sel', sel = [], vsel = new Set(), active = null, editExp = null, curExp = null;
 let undoL = [], redoL = [], autoKey = true, wireAll = false, solo = false, multi = false, meshSub = 'add', bg = 'grid', needThumb = false;
-let symEdit = false, formClip = null, kfClip = null;
+let protEdge = false, pathOpt = { w: 14, color: '#3a2a3f' }, symEdit = false, formClip = null, kfClip = null;
 const brush = { r: 50, s: 0.7 }, openGroups = new Set(['cabeça', 'olhos', 'boca']);
 const STD = new Set(STD_PARAMS.map((p) => p[0]));
 
@@ -204,10 +204,11 @@ function lookAt(p) { const r = ov.getBoundingClientRect(); look = [clamp((p[0] /
 
 function begin(e) {
   const p = pt(e), m = toM(p);
-  if (mode !== 'model') { lookAt(p); drag = { move: (_, q) => lookAt(q) }; return; }
+  if (mode !== 'model') { if (mode === 'test' && hitAt(m)) return; lookAt(p); drag = { move: (_, q) => lookAt(q) }; return; }
   if (tool === 'sel') return pickAt(p, m, e);
   if (tool === 'rot') return placeRot(m);
   if (tool === 'xf') return startXf(m);
+  if (tool === 'path') return startPath(m);
   const o = prim(); if (!o) return toast('Escolha uma peça primeiro (toque nela ou na lista).');
   if (tool === 'mesh') return meshTool(o, p, m, e);
   if (tool === 'brush') return startBrush(e, m);
@@ -240,6 +241,8 @@ function target(o) {
 function apply(o, tgt, w, dx, dy) {
   if (isMesh(o)) {
     const it = item(o.id); if (!it) return; const L = it.local, d = tgt.rest ? o.verts : tgt.form.d;
+    if (protEdge) { const bv = A.boundaryVerts(o); w = new Map([...w].filter(([i]) => !bv.has(i))); }
+    if (o.path) { const w2 = new Map(w); for (const [i, k] of w) if (!w2.has(i ^ 1)) w2.set(i ^ 1, k); w = w2; }
     for (const [i, k] of w) { const [lx, ly] = ev.toLocal(o.parent, L[i * 2], L[i * 2 + 1], dx * k, dy * k); d[i * 2] += lx; d[i * 2 + 1] += ly; }
   } else if (o.type === 'warp') {
     const s = ev.state.get(o.id); if (!s) return;
@@ -369,7 +372,7 @@ function setMode(k) {
   if (k !== 'test') { cam.stopCamera(); stopVoice(); }
   $('#area').className = mode === 'test' ? bg : ''; ui();
 }
-const TOOLS = [['sel', 'move', 'Escolher', 'V'], ['xf', 'fit', 'Transformar', 'T'], ['pts', 'pts', 'Pontos', 'A'], ['brush', 'brush', 'Deformar', 'B'], ['mesh', 'mesh', 'Malha', 'M'], ['rot', 'bone', 'Rotação', 'R'], ['pan', 'hand', 'Mão', 'H']];
+const TOOLS = [['sel', 'move', 'Escolher', 'V'], ['xf', 'fit', 'Transformar', 'T'], ['pts', 'pts', 'Pontos', 'A'], ['brush', 'brush', 'Deformar', 'B'], ['mesh', 'mesh', 'Malha', 'M'], ['rot', 'bone', 'Rotação', 'R'], ['path', 'brush', 'Traço', 'P'], ['pan', 'hand', 'Mão', 'H']];
 function tools() {
   const t = $('#tools'); if (mode !== 'model') { t.hidden = true; return; } t.hidden = false;
   t.replaceChildren(...TOOLS.map(([k, ic, n, key]) => el('button', { pressed: tool === k, label: `${n} (${key})`, onclick: () => { tool = k; vsel.clear(); ui(); } }, icon(ic), n)), el('hr'),
@@ -384,15 +387,17 @@ function opts() {
   toolOpts(o);
   if (editExp) { o.classList.add('banner'); o.prepend(el('b', {}, `${editExp.icon} ${editExp.name}`), el('button', { className: 'primary', onclick: () => { const e = editExp; editExp = null; active = null; values[e.param] = 0; curExp = e; setMode('expr'); } }, icon('check'), 'Concluir')); hint('O que você deformar agora vale só para esta expressão.'); }
 }
+const edgeB = () => el('button', { pressed: protEdge, label: 'Proteger bordas: os pontos da borda da peça não se mexem', onclick: () => { protEdge = !protEdge; opts(); } }, '▢ Bordas');
 const symB = () => el('button', { pressed: symEdit, label: 'Edição espelhada: o lado oposto da peça acompanha', onclick: () => { symEdit = !symEdit; opts(); } }, '⇋ Espelhar');
 const lockB = () => el('button', { pressed: !!M.lockRest, label: 'Travar a forma padrão (repouso)', onclick: () => { snap(); M.lockRest = !M.lockRest; opts(); changed(); } }, M.lockRest ? '🔒 Padrão' : '🔓 Padrão');
 function toolOpts(o) {
   const ak = el('button', { pressed: autoKey, onclick: () => { autoKey = !autoKey; opts(); } }, icon('key'), 'Chave automática'), ms = el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); } }, 'Várias');
   const p = activeP(), where = p && Math.abs((values[p.id] ?? p.def) - p.def) > 1e-6 ? `Editando: ${p.name} = ${num(values[p.id])}` : 'Editando a forma de repouso';
-  if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), symB(), lockB(), ak);
+  if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), symB(), lockB(), edgeB(), ak);
   else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover ponto'], ['del', 'Tirar ponto']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'));
-  else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), symB(), lockB(), ak);
+  else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), symB(), lockB(), edgeB(), ak);
   else if (tool === 'xf') o.replaceChildren(ms, el('button', { onclick: () => xfTurn(-10) }, '↺ 10°'), el('button', { onclick: () => xfTurn(10) }, '↻ 10°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Arraste para mover'));
+  else if (tool === 'path') o.replaceChildren(el('label', {}, 'Espessura', el('input', { type: 'range', min: 2, max: 80, value: pathOpt.w, oninput: (e) => { pathOpt.w = +e.target.value; } })), el('label', { className: 'row', css: 'gap:4px' }, 'Cor', el('input', { type: 'color', value: pathOpt.color, oninput: (e) => { pathOpt.color = e.target.value; } })), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Desenhe um traço: vira uma peça em faixa (ArtPath) que dobra pelos pontos do meio.'));
   else if (tool === 'rot') o.replaceChildren(el('span', { css: 'font-size:13.5px;font-weight:700' }, 'Toque onde fica o pivô (a junta) das peças escolhidas.'));
   else o.replaceChildren(ms, el('button', { onclick: () => { sel = M.meshes.map((x) => x.id); ui(); } }, 'Todas as peças'), el('button', { onclick: () => { sel = []; ui(); } }, 'Nenhuma'));
   hint(tool === 'xf' ? 'Transformar: move, gira e muda o tamanho das peças escolhidas (e do que estiver dentro delas), na forma de repouso.' : tool === 'mesh' ? 'Editar malha: mostra a forma de repouso. Os pontos levam a imagem junto.' : ['pts', 'brush'].includes(tool) ? where : '');
@@ -443,7 +448,7 @@ function props(o) {
       el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => pickMask(o) }, 'Recorte: ' + (masks.length ? masks.join(', ').slice(0, 26) : 'nenhum')), masks.length ? el('button', { pressed: !!o.maskInvert, onclick: () => { snap(); o.maskInvert = !o.maskInvert; right(); changed(); } }, 'Inverter') : null),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Malha'), el('button', { onclick: () => remeshSel(0.65) }, 'Mais pontos'), el('button', { onclick: () => remeshSel(1.5) }, 'Menos pontos')),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Cores'), colorIn('Multiply', o.mul || [1, 1, 1], (c) => { o.mul = c; }), colorIn('Screen', o.scr || [0, 0, 0], (c) => { o.scr = c; }), el('button', { onclick: () => { snap(); delete o.mul; delete o.scr; right(); changed(); } }, 'Limpar')),
-      glueBlock(o));
+      glueBlock(o), skinBlock(o), hitBlock(o));
   } else if (o.type === 'warp') {
     const has = Object.keys(o.keys).length;
     box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Grade'), ...[2, 3, 4, 5].map((n) => el('button', { pressed: o.cols === n, disabled: !!has, onclick: () => { snap(); o.cols = o.rows = n; rebuild(); right(); changed(); } }, `${n}x${n}`))), has ? el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px' }, 'A grade só muda antes de criar chaves.') : null);
@@ -712,16 +717,16 @@ async function toggleRec() {
 }
 function sampleMotion(m, t) {
   if (t > m.dur) return null; const v = {};
-  for (const [id, l] of Object.entries(m.tracks)) { let i = 0; while (i < l.length - 1 && l[i + 1][0] <= t) i++; const a = l[i], b = l[i + 1]; v[id] = b ? a[1] + (b[1] - a[1]) * ((t - a[0]) / (b[0] - a[0] || 1)) : a[1]; }
+  for (const [id, l] of Object.entries(m.tracks)) v[id] = A.sampleTrack(l, t);
   return v;
 }
 async function playMotion(m) { stopMotion(); rt.phys.reset(); moPlay = { m, t0: performance.now() }; if (m.sound) { const r = await db.get('media', m.sound); if (r) { moAudio = new Audio(URL.createObjectURL(r.blob)); moAudio.play().catch(() => {}); } } right(); }
 function stopMotion() { moPlay = null; if (moAudio) { moAudio.pause(); URL.revokeObjectURL(moAudio.src); moAudio = null; } right(); }
 // Formato .motion3.json do Live2D: curvas lineares por parâmetro (mesmos IDs).
 function motion3(m) {
-  const curves = Object.entries(m.tracks).map(([id, l]) => { const seg = [l[0][0], l[0][1]]; for (const [t, v] of l.slice(1)) seg.push(0, t, v); return { Target: 'Parameter', Id: id, Segments: seg }; });
+  const curves = Object.entries(m.tracks).map(([id, l]) => ({ Target: 'Parameter', Id: id, Segments: A.motion3Segments(l) }));
   const pts = Object.values(m.tracks).reduce((a, l) => a + l.length, 0);
-  return { Version: 3, Meta: { Duration: m.dur, Fps: m.fps, Loop: true, AreBeziersRestricted: true, CurveCount: curves.length, TotalSegmentCount: pts - curves.length, TotalPointCount: pts, UserDataCount: 0, TotalUserDataSize: 0 }, Curves: curves };
+  return { Version: 3, Meta: { Duration: m.dur, Fps: m.fps, Loop: true, AreBeziersRestricted: true, CurveCount: curves.length, TotalSegmentCount: pts - curves.length, TotalPointCount: pts + 2 * Object.values(m.tracks).reduce((a, l) => a + l.slice(0, -1).filter((k) => k[2] === 's').length, 0), UserDataCount: 0, TotalUserDataSize: 0 }, Curves: curves };
 }
 async function motionVideo(m, bgc) {
   const { canFilm, makeFilm } = await import('../film.js'); if (!canFilm()) return toast('Abra pelo Chrome atualizado para gerar vídeo.');
@@ -879,7 +884,7 @@ async function motionEditor(mo) {
   const tr = () => mo.tracks[pid], par = () => P(pid) || { min: -1, max: 1, def: 0 }, X = (t) => (t / mo.dur) * W, Y = (v) => H - 10 - ((v - par().min) / (par().max - par().min || 1)) * (H - 20);
   const draw = () => {
     g.clearRect(0, 0, W, H); g.fillStyle = 'rgba(200,31,66,.12)'; g.fillRect(X(t0), 0, X(t1) - X(t0), H); g.fillStyle = '#221d33'; g.fillRect(X(cursor), 0, 1.5, H);
-    const l = tr(); g.strokeStyle = '#c81f42'; g.lineWidth = 2; g.beginPath(); l.forEach(([t, v], i) => (i ? g.lineTo(X(t), Y(v)) : g.moveTo(X(t), Y(v)))); g.stroke();
+    const l = tr(); g.strokeStyle = '#c81f42'; g.lineWidth = 2; g.beginPath(); for (let x = 0; x <= W; x += 2) { const v = A.sampleTrack(l, (x / W) * mo.dur); x ? g.lineTo(x, Y(v)) : g.moveTo(x, Y(v)); } g.stroke();
     g.fillStyle = '#221d33'; if (l.length < 200) for (const [t, v] of l) g.fillRect(X(t) - 3, Y(v) - 3, 6, 6);
     info.textContent = `${tr().length} keyframes · trecho ${t0.toFixed(2)}–${t1.toFixed(2)} s · cursor ${cursor.toFixed(2)} s` + (kfClip ? ` · copiado: ${kfClip.keys.length} de ${P(kfClip.from)?.name || kfClip.from}` : '');
   };
@@ -902,7 +907,46 @@ async function motionEditor(mo) {
     el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: act(() => A.moveKeys(tr(), t0, t1, -0.1, mo.dur)) }, '◂ 0,1 s'), el('button', { onclick: act(() => A.moveKeys(tr(), t0, t1, 0.1, mo.dur)) }, '0,1 s ▸'),
       el('button', { onclick: act(() => { const l = tr(), k = A.simplify(l, (par().max - par().min) * 0.004); l.splice(0, l.length, ...k); }) }, 'Simplificar'),
       el('button', { onclick: act(() => { for (const id of Object.keys(mo.tracks)) { const l = mo.tracks[id], k = A.simplify(l, ((P(id)?.max ?? 1) - (P(id)?.min ?? 0)) * 0.004); l.splice(0, l.length, ...k); } }) }, 'Simplificar todas'),
+      ...[['l', 'Linear'], ['s', 'Suave (Bézier)'], ['c', 'Degrau']].map(([k, n]) => el('button', { onclick: act(() => A.setInterp(tr(), t0, t1, k)) }, n)),
       el('button', { className: 'danger', onclick: act(() => { const l = tr(), keep = l.filter(([t]) => t < t0 - 1e-6 || t > t1 + 1e-6); l.splice(0, l.length, ...(keep.length ? keep : [l[0]])); }) }, 'Apagar trecho')),
     el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => { snap(); M.motions.push({ ...structuredClone(mo), id: 'mo-' + uid(), name: mo.name + ' (espelhado)', tracks: A.mirrorMotion(M, mo) }); changed(); toast('Movimento espelhado criado.'); } }, '⇋ Espelhar movimento'), el('button', { className: 'primary', onclick: () => c() }, 'Fechar'))]);
   right();
+}
+
+// ---------- ArtPath: desenhar um traço que vira peça em faixa ----------
+function startPath(m0) {
+  const pts = [m0]; lasso = [toS(...m0)];
+  drag = { move: (_, q) => { pts.push(toM(q)); lasso.push(q); }, end: async () => {
+    lasso = null; if (pts.length < 3) return toast('Traço curto demais.');
+    const w = pathOpt.w, st = A.pathStrip(pts, w), xs = st.verts.filter((_, i) => !(i % 2)), ys = st.verts.filter((_, i) => i % 2), x0 = Math.floor(Math.min(...xs)) - 2, y0 = Math.floor(Math.min(...ys)) - 2, W = Math.ceil(Math.max(...xs)) - x0 + 4, H = Math.ceil(Math.max(...ys)) - y0 + 4;
+    const c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d'); g.strokeStyle = pathOpt.color; g.lineWidth = w; g.lineCap = g.lineJoin = 'round'; g.beginPath(); st.spine.forEach(([x, y], i) => (i ? g.lineTo(x - x0, y - y0) : g.moveTo(x - x0, y - y0))); g.stroke();
+    snap(); const media = []; const mesh = await S.addLayer(M, 'Traço ' + (M.meshes.filter((x) => x.path).length + 1), c, x0, y0, { path: true, z: Math.max(0, ...M.meshes.map((x) => x.z)) + 10 }, media); await db.putAll({ media });
+    mesh.verts = st.verts; mesh.tris = st.tris; mesh.uv = st.verts.map((v, i) => (i % 2 ? (v - y0) / H : (v - x0) / W));
+    const bmp = await createImageBitmap(c); R.setTexture(mesh.tex, bmp); bmp.close(); sel = [mesh.id]; tool = 'pts'; rebuild(); ui(); changed(); toast('Traço criado. Com Pontos, arraste os pontos do meio para curvar (os dois lados andam juntos).', 5000);
+  } };
+}
+// ---------- Skinning ----------
+function skinBlock(o) {
+  const bones = M.deformers.filter((d) => d.type === 'rot');
+  return el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Skinning'), o.skin ? el('span', { className: 'soft', css: 'font-size:12px' }, `${o.skin.bones.length} osso(s)`) : null,
+    el('button', { disabled: !bones.length, label: bones.length ? '' : 'Crie deformadores de rotação (ossos) primeiro', onclick: () => skinDialog(o, bones) }, o.skin ? 'Refazer pesos' : 'Ligar a ossos…'), o.skin ? el('button', { onclick: () => { snap(); delete o.skin; afterEdit('Skinning removido.'); } }, 'Tirar') : null);
+}
+async function skinDialog(o, bones) {
+  const ch = new Set(o.skin?.bones || []), st = { f: 2 };
+  const r = await ask('Skinning de ' + o.name, (c) => [el('p', { className: 'soft', css: 'margin-top:6px' }, 'Cada ponto da peça segue os ossos escolhidos, com mais peso para o osso mais perto. Bom para braços, pernas, rabos e mangas dobrando macio.'),
+    ...bones.map((b) => el('label', { className: 'row' }, el('input', { type: 'checkbox', checked: ch.has(b.id), onchange: (e) => (e.target.checked ? ch.add(b.id) : ch.delete(b.id)) }), b.name)),
+    slider('Transição entre ossos (maior = mais dura)', st.f, 1, 4, 0.5, (v) => { st.f = v; }),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Calcular pesos'), el('button', { onclick: () => c() }, 'Cancelar'))]);
+  if (!r || !ch.size) return; snap();
+  if (o.parent) reparent(M, o, null); // pesos e ossos trabalham no espaço do modelo
+  autoSkin(M, o, [...ch], st.f); afterEdit('Pesos calculados. Gire os ossos (parâmetros) para ver a peça dobrar.');
+}
+// ---------- áreas de toque (malhas de colisão / HitAreas) ----------
+function hitBlock(o) {
+  return el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Área de toque'),
+    select([['', 'Nenhuma'], ...M.expressions.map((e) => [e.id, 'Toque → ' + e.name])], o.hit?.exp || '', (v) => { snap(); if (v) o.hit = { name: o.name, exp: v }; else delete o.hit; changed(); }));
+}
+function hitAt(m) {
+  for (let i = list.length - 1; i >= 0; i--) { const it = list[i], h = it.mesh.hit; if (!h || it.op < 0.05 || !locate(it.pts, it.mesh.tris, m[0], m[1])) continue; const e = M.expressions.find((x) => x.id === h.exp); if (e) { trigger(e, { hold: 1.5 }); toast(e.name, 900); return true; } }
+  return false;
 }

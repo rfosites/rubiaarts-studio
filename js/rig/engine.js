@@ -161,7 +161,7 @@ export class Evaluator {
       const acc = accumulate(mesh, values, { d: new Array(mesh.verts.length).fill(0), op: 0, z: 0 }, this.paramById);
       const p = new Float64Array(mesh.verts.length); for (let i = 0; i < p.length; i++) p[i] = mesh.verts[i] + acc.d[i];
       const local = mesh.parent ? Float64Array.from(p) : p; // antes dos deformadores: o editor converte arrastos com isso
-      if (mesh.parent) this.toModel(mesh.parent, p);
+      if (mesh.skin?.bones?.length) this.skin(mesh, p); else if (mesh.parent) this.toModel(mesh.parent, p);
       let op = clamp(mesh.opacity + acc.op, 0, 1), vis = mesh.visible, part = this.partById.get(mesh.part);
       while (part) { op *= part.opacity; vis = vis && part.visible; part = this.partById.get(part.parent); }
       const col = (base, dc, lo) => (base || dc ? [0, 1, 2].map((j) => clamp((base?.[j] ?? lo) + (dc?.[j] ?? 0), 0, 1)) : null);
@@ -169,6 +169,15 @@ export class Evaluator {
     }
     glue(m, out);
     out.sort((a, b) => a.z - b.z); this.drawList = out; return out;
+  }
+  // Skinning: cada vértice segue vários ossos (deformadores de rotação) com pesos; o que sobra do peso segue o pai.
+  skin(mesh, p) {
+    const B = mesh.skin.bones.filter((b) => this.defs.has(b)), nb = mesh.skin.bones.length, W = mesh.skin.w, n = p.length / 2, outs = B.map((b) => this.toModel(b, Float64Array.from(p))), base = mesh.parent ? this.toModel(mesh.parent, Float64Array.from(p)) : Float64Array.from(p);
+    for (let i = 0; i < n; i++) {
+      let x = 0, y = 0, sw = 0;
+      mesh.skin.bones.forEach((b, j) => { const k = B.indexOf(b); if (k < 0) return; const w = W[i * nb + j] || 0; x += outs[k][i * 2] * w; y += outs[k][i * 2 + 1] * w; sw += w; });
+      const r = Math.max(0, 1 - sw); p[i * 2] = x + base[i * 2] * r; p[i * 2 + 1] = y + base[i * 2 + 1] * r;
+    }
   }
   // Leva pontos do espaço de repouso do deformador `id` até o espaço do modelo (no lugar).
   toModel(id, p) {
@@ -217,6 +226,13 @@ function glue(m, out) {
     const A = by.get(g.a), B = by.get(g.b); if (!A || !B) continue; const w = g.w ?? 0.5;
     for (const [ia, ib] of g.pairs) { for (const c of [0, 1]) { const va = A.pts[ia * 2 + c], vb = B.pts[ib * 2 + c]; if (va === undefined || vb === undefined) continue; const mid = vb + (va - vb) * w; A.pts[ia * 2 + c] = mid; B.pts[ib * 2 + c] = mid; } }
   }
+}
+// Pesos automáticos de skinning: mais perto do osso (segmento pivô-ponta) = mais peso. Vértices em espaço do modelo (repouso).
+export function autoSkin(m, mesh, boneIds, falloff = 2) {
+  const ev = new Evaluator(m); ev.run(ev.defaults()); const segs = boneIds.map((id) => ev.handles(id)), n = mesh.verts.length / 2, w = [];
+  const dseg = (px, py, h) => { const [ax, ay, bx, by] = h, dx = bx - ax, dy = by - ay, t = clamp(((px - ax) * dx + (py - ay) * dy) / (dx * dx + dy * dy || 1), 0, 1); return Math.hypot(px - ax - dx * t, py - ay - dy * t); };
+  for (let i = 0; i < n; i++) { const ds = segs.map((h) => 1 / (dseg(mesh.verts[i * 2], mesh.verts[i * 2 + 1], h) + 4) ** falloff), s = ds.reduce((a, b) => a + b, 0) || 1; for (const d of ds) w.push(+(d / s).toFixed(4)); }
+  mesh.skin = { bones: [...boneIds], w }; return mesh.skin;
 }
 // Acha os pares de vértices próximos (em repouso) entre duas malhas.
 export function gluePairs(m, a, b, dist = 6) {
