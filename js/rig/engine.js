@@ -85,9 +85,19 @@ export function removeKey(o, p, v) {
   if (!k.at.length || (k.at.length === 1 && Math.abs(k.at[0] - p.def) < 1e-6 && isZero(k.forms[0]))) delete o.keys[p.id];
   return true;
 }
-const isZero = (f) => (f.d ? f.d.every((x) => !x) && !f.op && !f.z : !f.a && !f.x && !f.y && !f.s);
+const isZero = (f) => (f.d ? f.d.every((x) => !x) && !f.op && !f.z && isIdT(f.t) : !f.a && !f.x && !f.y && !f.s);
+// Transformação de um keyform (malhas e warps): posição, rotação (graus), escala, inclinação. Ausente = identidade.
+export const T0 = () => ({ x: 0, y: 0, r: 0, sx: 1, sy: 1, kx: 0, ky: 0 });
+const T_ADD = ['x', 'y', 'r', 'kx', 'ky'], T_MUL = ['sx', 'sy'];
+export const isIdT = (t) => !t || (T_ADD.every((k) => !t[k]) && T_MUL.every((k) => (t[k] ?? 1) === 1));
+export function lerpT(a, b, u) { if (!a && !b) return undefined; const A = a || T0(), B = b || T0(), o = {}; for (const k of [...T_ADD, ...T_MUL]) { const d = T_MUL.includes(k) ? 1 : 0, x = A[k] ?? d; o[k] = x + ((B[k] ?? d) - x) * u; } return o; }
+// Matriz linear 2x2 [a, b, c, d] (x' = a x + b y; y' = c x + d y) = Rotação · Inclinação · Escala.
+export function linT(t) { const r = (t.r * Math.PI) / 180, c = Math.cos(r), s = Math.sin(r), m00 = t.sx, m01 = t.kx * t.sy, m10 = t.ky * t.sx, m11 = t.sy; return [c * m00 - s * m10, c * m01 - s * m11, s * m00 + c * m10, s * m01 + c * m11]; }
+// Pivô (no espaço de repouso do objeto): o.pivot, ou o centro da forma de repouso.
+export function pivotOf(o) { if (o.pivot) return o.pivot; if (o.type === 'warp') return [o.rect.x + o.rect.w / 2, o.rect.y + o.rect.h / 2]; let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; const v = o.verts; for (let i = 0; i < v.length; i += 2) { x0 = Math.min(x0, v[i]); x1 = Math.max(x1, v[i]); y0 = Math.min(y0, v[i + 1]); y1 = Math.max(y1, v[i + 1]); } return [(x0 + x1) / 2, (y0 + y1) / 2]; }
+export function applyT(o, t, p) { if (isIdT(t)) return null; const L = linT(t), [px, py] = pivotOf(o); for (let i = 0; i < p.length; i += 2) { const x = p[i] - px, y = p[i + 1] - py; p[i] = px + t.x + L[0] * x + L[1] * y; p[i + 1] = py + t.y + L[2] * x + L[3] * y; } return L; }
 function lerpForm(a, b, t) {
-  if (a.d) { const d = new Array(a.d.length); for (let i = 0; i < d.length; i++) d[i] = a.d[i] + (b.d[i] - a.d[i]) * t; return { d, op: a.op + (b.op - a.op) * t, z: a.z + (b.z - a.z) * t }; }
+  if (a.d) { const d = new Array(a.d.length); for (let i = 0; i < d.length; i++) d[i] = a.d[i] + (b.d[i] - a.d[i]) * t; const o = { d, op: a.op + (b.op - a.op) * t, z: a.z + (b.z - a.z) * t }, tt = lerpT(a.t, b.t, t); if (tt) o.t = tt; for (const c of ['mc', 'sc']) if (a[c] || b[c]) o[c] = [0, 1, 2].map((j) => (a[c]?.[j] || 0) + ((b[c]?.[j] || 0) - (a[c]?.[j] || 0)) * t); return o; }
   return { a: a.a + (b.a - a.a) * t, x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, s: a.s + (b.s - a.s) * t };
 }
 function seg(at, v) { // índice e fração entre as chaves vizinhas
@@ -115,6 +125,7 @@ function addForm(acc, a, b, t, w) {
     const ad = a.d, bd = b?.d, d = acc.d;
     if (b) for (let j = 0; j < d.length; j++) d[j] += (ad[j] + (bd[j] - ad[j]) * t) * w; else for (let j = 0; j < d.length; j++) d[j] += ad[j] * w;
     acc.op += (b ? a.op + (b.op - a.op) * t : a.op) * w; acc.z += (b ? a.z + (b.z - a.z) * t : a.z) * w;
+    if (a.t || b?.t) { const v = lerpT(a.t, b?.t, b ? t : 0), T = (acc.T ||= T0()); for (const k of T_ADD) T[k] += v[k] * w; for (const k of T_MUL) T[k] *= 1 + (v[k] - 1) * w; }
     for (const c of COLS) if (a[c] || b?.[c]) { const A = a[c] || [0, 0, 0], Bc = b?.[c] || [0, 0, 0]; acc[c] ||= [0, 0, 0]; for (let j = 0; j < 3; j++) acc[c][j] += (b ? A[j] + (Bc[j] - A[j]) * t : A[j]) * w; }
   } else for (const c of ['a', 'x', 'y', 's']) acc[c] += (b ? a[c] + (b[c] - a[c]) * t : a[c]) * w;
 }
@@ -151,7 +162,7 @@ export class Evaluator {
   run(values) {
     const m = this.model, st = new Map(); this.values = values; this.state = st;
     for (const d of m.deformers) {
-      if (d.type === 'warp') { const acc = accumulate(d, values, { d: new Array(formSize(d)).fill(0), op: 0, z: 0 }, this.paramById), r = warpRest(d); for (let i = 0; i < r.length; i++) r[i] += acc.d[i]; st.set(d.id, { pts: r }); }
+      if (d.type === 'warp') { const acc = accumulate(d, values, { d: new Array(formSize(d)).fill(0), op: 0, z: 0 }, this.paramById), r = warpRest(d); for (let i = 0; i < r.length; i++) r[i] += acc.d[i]; const L = applyT(d, acc.T, r); st.set(d.id, { pts: r, T: acc.T || null, L }); }
       else { const acc = accumulate(d, values, { a: 0, x: 0, y: 0, s: 0 }, this.paramById); st.set(d.id, { a: acc.a, x: d.x + acc.x, y: d.y + acc.y, s: 1 + acc.s }); }
     }
     for (const ik of m.ik || []) solveIK(this, ik, values);
@@ -160,12 +171,13 @@ export class Evaluator {
     for (const mesh of m.meshes) {
       const acc = accumulate(mesh, values, { d: new Array(mesh.verts.length).fill(0), op: 0, z: 0 }, this.paramById);
       const p = new Float64Array(mesh.verts.length); for (let i = 0; i < p.length; i++) p[i] = mesh.verts[i] + acc.d[i];
+      const L = applyT(mesh, acc.T, p); // transformação dos keyforms (posição, rotação, escala, inclinação) em torno do pivô
       const local = mesh.parent ? Float64Array.from(p) : p; // antes dos deformadores: o editor converte arrastos com isso
       if (mesh.skin?.bones?.length) this.skin(mesh, p); else if (mesh.parent) this.toModel(mesh.parent, p);
       let op = clamp(mesh.opacity + acc.op, 0, 1), vis = mesh.visible, part = this.partById.get(mesh.part);
       while (part) { op *= part.opacity; vis = vis && part.visible; part = this.partById.get(part.parent); }
       const col = (base, dc, lo) => (base || dc ? [0, 1, 2].map((j) => clamp((base?.[j] ?? lo) + (dc?.[j] ?? 0), 0, 1)) : null);
-      out.push({ mesh, pts: p, local, op: vis ? op : 0, z: mesh.z + acc.z, mul: col(mesh.mul, acc.mc, 1), scr: col(mesh.scr, acc.sc, 0) });
+      out.push({ mesh, pts: p, local, T: acc.T || null, L, op: vis ? op : 0, z: mesh.z + acc.z, mul: col(mesh.mul, acc.mc, 1), scr: col(mesh.scr, acc.sc, 0) });
     }
     glue(m, out);
     out.sort((a, b) => a.z - b.z); this.drawList = out; return out;

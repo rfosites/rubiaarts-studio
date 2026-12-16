@@ -1,0 +1,57 @@
+# Checklist do Rigging
+
+Legenda: ✅ feito e testado · 🟡 parcial · ❌ não feito
+
+Testes automáticos do motor: `node tests/rig.test.mjs` (23 verificações: interpolação 1D, grade 2D bilinear,
+isolamento entre keyforms, Copy/Paste com transformação, vinculação sem perda, salvar/carregar).
+Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simulados (`pointerType: 'touch'`).
+
+## Fase 1: Transformar dentro dos parâmetros
+- ✅ Transformação gravada no keyform (`form.t`: posição, rotação, escala X/Y, inclinação X/Y). A base não é tocada.
+- ✅ Valor final = base + parâmetros (posição/rotação/inclinação somam; escala multiplica), em torno do pivô.
+- ✅ Com valor exatamente num keyform: grava só nele. Os outros keyforms ficam iguais (teste T5).
+- ✅ Entre keyforms: aviso + "Criar keyform aqui"; nada é gravado (teste T6).
+- ✅ Sem parâmetro: edita a forma base (comportamento antigo).
+- ✅ Arrastar o parâmetro interpola sem saltos (teste T4). O gizmo fica na forma interpolada atual.
+- ✅ Mover, girar (alça redonda), escala proporcional (cantos), esticar/achatar (laterais), inclinar (modo Inclinar),
+  distorcer cada canto (modo Distorcer cantos, grava nos vértices do keyform), espelhar (⇋), travar proporção,
+  várias peças ao mesmo tempo.
+- 🟡 Pivô: arrastável (cruz vermelha) e usado como centro do giro e da escala. Fica guardado durante a seleção,
+  mas não é salvo por peça (cada peça gira em torno do próprio centro, com a posição compensada).
+- ✅ Undo/redo (T7), salvar e recarregar (T8).
+- 🟡 Toque/S Pen: usa Pointer Events com `touch-action: none` e alças com área mínima para o dedo e a caneta.
+  Testado com mouse e toque simulado; não foi testado num tablet de verdade.
+- 🟡 Escala e inclinação no keyform usam os eixos da própria peça (como no Cubism). Peça já girada + esticar
+  "na tela" estica no eixo da peça, não no da tela.
+
+## Fase 2: Vinculação 2D
+- ✅ Dois vinculados: controlador quadrado com grade nas posições dos keyforms, ponto vermelho e campos numéricos.
+- ✅ Tocar num cruzamento escolhe aquela combinação; arrastar muda os dois, inclusive na diagonal.
+- ✅ Cada cruzamento é um keyform (correção bilinear em cima das formas de cada parâmetro). O Transformar grava nele.
+- ✅ Interpolação bilinear (teste: meio da célula = 1/4 da correção do canto).
+- ✅ "+ Linha aqui" / "− Linha": acrescenta ou tira keyforms num eixo; a grade se atualiza sem perder as formas.
+- ✅ Desvincular, revincular e trocar eixos sem perder dados. Vários controladores independentes.
+- ✅ Os parâmetros continuam funcionando sozinhos. Com três ou mais vinculados, eles se movem juntos na proporção.
+
+## Fase 3: Malhas
+- ✅ Três métodos independentes: malha automática, malha manual/personalizada, pontos livres sem malha (deformador de curva).
+- ✅ Pôr, tirar e mover pontos; seleção por laço; ligar 3 pontos (triângulo manual); tirar triângulo.
+- ✅ Densidade (Mais/Menos pontos), suavizar (bordas protegidas), "Tornar personalizada" (a malha automática pede confirmação).
+- ✅ Copiar/colar malha entre peças, espelhar malha, duplicar peça. As formas das chaves são reamostradas.
+- ✅ Vértices gravados por keyform (Pontos, Deformar, Distorcer cantos), com undo/redo.
+- 🟡 Copiar/colar e espelhar malha tiram o Skinning e o Glue da peça (os índices dos pontos mudam). O app avisa nas mensagens.
+
+## Fase 4
+- ✅ 4.1 Parâmetros: nome/ID, limites, grupos, busca, validação, duplicar, lote, apagar keyform(s) com confirmação,
+  travar padrão, selecionar peças.
+- ✅ 4.2 Copy/Paste/Paste Special/Blend Form, com espelho; a transformação entra como propriedade.
+- 🟡 4.3 Interpolação linear/suave/Bézier/degrau por parâmetro; curva Bézier editável por números, não por alças.
+- ✅ 4.4 Opacidade, visibilidade, ordem, Multiply/Screen, máscara invertida por parâmetro.
+- 🟡 4.5 Warp, rotação, hierarquia, Skinning (pesos automáticos, sem pintura manual), ArtPath, Glue, áreas de toque,
+  Motion Mirroring, edição espelhada, Repeat, pesos. Deformação compartilhada = colocar as peças no mesmo deformador.
+- 🟡 4.6 Timeline: copiar, recortar, colar, mover, mudar entre trilhas, modos de colagem, interpolação por trecho.
+  Falta um editor de curvas com alças Bézier.
+- ✅ 4.7 VTuber: rastreamento, voz/fonemas, piscar, física, expressões, prioridade por parâmetro.
+
+## Não possível
+- ❌ Gerar `.moc3` / `.cmo3` (formatos fechados do Live2D).

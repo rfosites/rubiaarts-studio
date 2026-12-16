@@ -1,0 +1,75 @@
+// Testes do motor de rigging (sem navegador): node tests/rig.test.mjs
+// Cobrem: transformação por keyform (1D), grade 2D bilinear de parâmetros vinculados, isolamento entre keyforms,
+// Copy/Paste Form com transformação, vinculação sem perda e ida e volta de salvar/carregar (JSON).
+import * as E from '../js/rig/engine.js';
+import * as A from '../js/rig/advanced.js';
+
+let fails = 0;
+const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
+const near = (a, b, e = 1e-6) => Math.abs(a - b) < e;
+const center = (pts) => { let x = 0, y = 0; for (let i = 0; i < pts.length; i += 2) { x += pts[i]; y += pts[i + 1]; } return [x / (pts.length / 2), y / (pts.length / 2)]; };
+const angle = (pts) => Math.atan2(pts[3] - pts[1], pts[2] - pts[0]) * 180 / Math.PI; // aresta do vértice 0 ao 1
+const width = (pts) => Math.hypot(pts[2] - pts[0], pts[3] - pts[1]);
+
+function model() {
+  const m = E.newModel('t', 400, 400);
+  m.meshes.push(E.newMesh('quadrado', 'tx', [100, 100, 200, 100, 100, 200, 200, 200], [0, 1, 2, 1, 3, 2]));
+  m.params.push(E.newParam('ParamX', 'X', -1, 1, 0), E.newParam('ParamY', 'Y', -1, 1, 0));
+  return m;
+}
+const run = (m, v) => { const ev = new E.Evaluator(m); return ev.run({ ...ev.defaults(), ...v })[0].pts; };
+
+// ---------- Fase 1: transformação gravada no keyform ----------
+{
+  const m = model(), o = m.meshes[0], X = E.findParam(m, 'ParamX');
+  E.addKey(o, X, -1).t = { ...E.T0(), x: -50 };                       // mínimo: para a esquerda
+  E.addKey(o, X, 1).t = { ...E.T0(), x: 50, r: 90, sx: 2, sy: 0.5 };  // máximo: direita, gira, estica/achata
+  const base = run(m, {}), mn = run(m, { ParamX: -1 }), mx = run(m, { ParamX: 1 }), mid = run(m, { ParamX: 0.5 });
+  ok(near(center(base)[0], 150) && near(center(base)[1], 150), 'padrão = forma base (sem transformação)');
+  ok(near(center(mn)[0], 100), 'keyform mínimo: deslocado para a esquerda');
+  ok(near(center(mx)[0], 200) && near(angle(mx), 90, 1e-6) && near(width(mx), 200), 'keyform máximo: direita, girado 90°, escala X 2');
+  ok(near(center(mid)[0], 175) && near(angle(mid), 45, 1e-6) && near(width(mid), 150), 'meio do caminho: interpolação suave (posição, rotação, escala)');
+  ok(near(o.keys.ParamX.forms[0].t.x, -50) && !o.keys.ParamX.forms[1].t, 'editar um keyform não muda os outros (padrão continua sem transformação)');
+  // parâmetros diferentes: posição/rotação somam, escala multiplica
+  const Y = E.findParam(m, 'ParamY'); E.addKey(o, Y, 1).t = { ...E.T0(), r: 10, sx: 1.5 };
+  const both = run(m, { ParamX: 1, ParamY: 1 }); ok(near(angle(both), 100, 1e-6) && near(width(both), 300), 'entre parâmetros: rotação soma (90+10), escala multiplica (2×1,5)');
+  // inclinação
+  E.addKey(o, Y, -1).t = { ...E.T0(), kx: 0.5 }; const sk = run(m, { ParamY: -1 }); ok(near(sk[0] - sk[4], -50), 'inclinação horizontal (skew) desloca o topo em relação à base');
+  // repouso de volta
+  ok(near(center(run(m, {}))[0], 150), 'voltar ao padrão: posição original');
+}
+// ---------- Fase 2: grade 2D bilinear ----------
+{
+  const m = model(), o = m.meshes[0], X = E.findParam(m, 'ParamX'), Y = E.findParam(m, 'ParamY');
+  A.link(m, [X.id, Y.id]); const [ax, ay] = A.linked(m, X); ok(ax === X && ay === Y, 'vinculados: X = 1º, Y = 2º');
+  E.addKey(o, X, -1).t = { ...E.T0(), x: -40 }; E.addKey(o, X, 1).t = { ...E.T0(), x: 40 };
+  E.addKey(o, Y, 1).t = { ...E.T0(), y: -40 }; E.addKey(o, Y, -1).t = { ...E.T0(), y: 40 };
+  const g = A.gridForm(m, o, X, Y, 1, 1); ok(!!g && g.combo.ax.length === 3 && g.combo.bx.length === 3, 'grade 3×3 nas posições dos keyforms');
+  g.form.t = { ...E.T0(), r: 30, sx: 1.2 }; // canto superior direito: giro e escala próprios
+  const c11 = run(m, { ParamX: 1, ParamY: 1 }); ok(near(center(c11)[0], 190) && near(center(c11)[1], 110) && near(angle(c11), 30, 1e-6), 'canto: soma das bordas + correção do canto');
+  const half = run(m, { ParamX: 0.5, ParamY: 0.5 }); ok(near(angle(half), 7.5, 1e-6), 'diagonal no meio da célula: bilinear (30° × 0,25)');
+  const edge = run(m, { ParamX: 1, ParamY: 0 }); ok(near(angle(edge), 0, 1e-6) && near(center(edge)[0], 190), 'borda (Y no padrão): só o keyform de X');
+  ok(A.gridForm(m, o, X, Y, 0.3, 1) === null, 'valor entre keyforms: nenhuma forma (não grava por engano)');
+  X.keysAt = [0.3]; ok(!!A.gridForm(m, o, X, Y, 0.3, 1) && A.pairCombo(o, X, Y).ax.length === 4, '"Criar keyform aqui" acrescenta uma linha na grade sem perder as outras');
+  ok(near(angle(run(m, { ParamX: 1, ParamY: 1 })), 30, 1e-6), 'a correção do canto continuou após expandir a grade');
+  A.unlink(m, X); ok(!X.link && !Y.link && near(angle(run(m, { ParamX: 1, ParamY: 1 })), 30, 1e-6), 'desvincular não perde dados');
+  A.link(m, [Y.id, X.id]); Y.linkAxis = 0; X.linkAxis = 1; ok(A.linked(m, X)[0] === Y, 'trocar eixos (Y vira X) sem perder dados');
+  const vv = {}; A.moveLinked(m, vv, X, 0.5); ok(vv.ParamX === 0.5 && vv.ParamY === undefined, 'dois vinculados: controles continuam individuais');
+}
+// ---------- Copy/Paste Form leva a transformação ----------
+{
+  const m = model(), o = m.meshes[0], X = E.findParam(m, 'ParamX'), Y = E.findParam(m, 'ParamY');
+  E.addKey(o, X, 1).t = { ...E.T0(), x: 30, r: 20 }; const clip = A.copyForms([o], X, 1);
+  A.pasteForm(o, Y, 1, A.clipFor(clip, o), { fx: true }); const f = o.keys.ParamY.forms[o.keys.ParamY.at.indexOf(1)];
+  ok(near(f.t.x, -30) && near(f.t.r, -20), 'colar espelhado inverte posição X e rotação');
+  A.pasteForm(o, Y, -1, A.clipFor(clip, o), { props: ['op'] }); ok(!o.keys.ParamY.forms[0].t, 'colar especial sem "Transformação" não copia a transformação');
+}
+// ---------- Salvar e carregar (o modelo é salvo como JSON) ----------
+{
+  const m = model(), o = m.meshes[0], X = E.findParam(m, 'ParamX'), Y = E.findParam(m, 'ParamY');
+  E.addKey(o, X, 1).t = { ...E.T0(), x: 10, r: 15, sx: 1.3, ky: 0.2 }; A.link(m, [X.id, Y.id]); A.gridForm(m, o, X, Y, 1, 1).form.t = { ...E.T0(), y: 5 }; o.pivot = [120, 130];
+  const back = JSON.parse(JSON.stringify(m)), v = { ParamX: 0.7, ParamY: 0.4 };
+  ok(JSON.stringify(Array.from(run(m, v))) === JSON.stringify(Array.from(run(back, v))), 'salvar e recarregar: mesma forma em qualquer valor');
+  ok(back.params.find((p) => p.id === 'ParamX').link && back.meshes[0].combo, 'vinculação e grade 2D salvas');
+}
+console.log(fails ? `\n${fails} falha(s)` : '\nTodos os testes passaram.'); process.exitCode = fails ? 1 : 0;

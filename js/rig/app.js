@@ -16,12 +16,12 @@ import * as K from './keywords.js';
 import { rigObject, MOTIONS } from './objrig.js';
 import { perf } from '../perf.js';
 import * as A from './advanced.js';
-import { INTERP, gluePairs, autoSkin } from './engine.js';
+import { INTERP, gluePairs, autoSkin, T0, pivotOf } from './engine.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
 let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
 let view = { x: 0, y: 0, k: 1 }, mode = 'model', tool = 'sel', sel = [], vsel = new Set(), active = null, editExp = null, curExp = null;
-let undoL = [], redoL = [], autoKey = true, wireAll = false, solo = false, multi = false, meshSub = 'add', bg = 'grid', needThumb = false;
+let undoL = [], redoL = [], autoKey = false, wireAll = false, solo = false, multi = false, meshSub = 'add', bg = 'grid', needThumb = false;
 let protEdge = false, pathOpt = { w: 14, color: '#3a2a3f' }, symEdit = false, formClip = null, kfClip = null;
 const brush = { r: 50, s: 0.7 }, openGroups = new Set(['cabeça', 'olhos', 'boca']);
 const STD = new Set(STD_PARAMS.map((p) => p[0]));
@@ -170,6 +170,7 @@ function overlay() {
       og.fillStyle = first && vsel.has(1) ? '#c81f42' : '#2ba084'; og.beginPath(); og.arc(tx, ty, 7, 0, 7); og.fill();
     }
   }
+  if (tool === 'xf' && sel.length) xfOverlay();
   if (lasso?.length > 1) { og.strokeStyle = '#221d33'; og.setLineDash([4, 4]); og.beginPath(); og.moveTo(...lasso[0]); for (const p of lasso) og.lineTo(...p); og.closePath(); og.stroke(); og.setLineDash([]); }
   if (tool === 'brush' && hover) { og.strokeStyle = '#c81f42'; og.lineWidth = 2; og.beginPath(); og.arc(hover[0], hover[1], brush.r, 0, 7); og.stroke(); }
 }
@@ -207,7 +208,7 @@ function begin(e) {
   if (mode !== 'model') { if (mode === 'test' && hitAt(m)) return; lookAt(p); drag = { move: (_, q) => lookAt(q) }; return; }
   if (tool === 'sel') return pickAt(p, m, e);
   if (tool === 'rot') return placeRot(m);
-  if (tool === 'xf') return startXf(m);
+  if (tool === 'xf') return startXf(m, p, e);
   if (tool === 'path') return startPath(m);
   const o = prim(); if (!o) return toast('Escolha uma peça primeiro (toque nela ou na lista).');
   if (tool === 'mesh') return meshTool(o, p, m, e);
@@ -227,11 +228,12 @@ function choose(id, add) { if (add) sel = sel.includes(id) ? sel.filter((x) => x
 
 // Onde vai a mudança: chave do parâmetro ativo (cria se faltar) ou a forma de repouso.
 function target(o) {
-  const p = activeP();
+  const p = activeP(), q = p && !editExp ? pair2(p) : null;
+  if (q && offDef(p) && offDef(q)) { const [X, Y] = A.linked(M, p); let g = A.gridForm(M, o, X, Y, curV(X), curV(Y)); if (!g && autoKey) { markHere(); g = A.gridForm(M, o, X, Y, curV(X), curV(Y)); } return g ? { form: g.form, p, combo: g.combo } : null; }
   if (p && !editExp) { const c = A.comboTarget(o, shown, p.id); if (c && Math.abs(shown[c.combo.a] - P(c.combo.a).def) > 1e-6 && Math.abs(shown[c.combo.b] - P(c.combo.b).def) > 1e-6) return { form: c.form, p, combo: c.combo }; }
   if (p && Math.abs((shown[p.id] ?? p.def) - p.def) > 1e-6) {
     const v = values[p.id] ?? (editExp ? 1 : p.def); let i = keyIndex(o, p, v);
-    if (i < 0) { if (!autoKey) return null; addKey(o, p, v); i = keyIndex(o, p, v); }
+    if (i < 0) { if (!autoKey && !editExp && !A.onGrid(M, p, v)) return null; addKey(o, p, v); i = keyIndex(o, p, v); }
     return { form: o.keys[p.id].forms[i], p };
   }
   if (M.lockRest) return { locked: true };
@@ -243,11 +245,11 @@ function apply(o, tgt, w, dx, dy) {
     const it = item(o.id); if (!it) return; const L = it.local, d = tgt.rest ? o.verts : tgt.form.d;
     if (protEdge) { const bv = A.boundaryVerts(o); w = new Map([...w].filter(([i]) => !bv.has(i))); }
     if (o.path) { const w2 = new Map(w); for (const [i, k] of w) if (!w2.has(i ^ 1)) w2.set(i ^ 1, k); w = w2; }
-    for (const [i, k] of w) { const [lx, ly] = ev.toLocal(o.parent, L[i * 2], L[i * 2 + 1], dx * k, dy * k); d[i * 2] += lx; d[i * 2 + 1] += ly; }
+    for (const [i, k] of w) { const [lx, ly] = invL(it.L, ev.toLocal(o.parent, L[i * 2], L[i * 2 + 1], dx * k, dy * k)); d[i * 2] += lx; d[i * 2 + 1] += ly; }
   } else if (o.type === 'warp') {
     const s = ev.state.get(o.id); if (!s) return;
     if (tgt.rest) { const [lx, ly] = ev.toLocal(o.parent, o.rect.x, o.rect.y, dx, dy); o.rect.x += lx; o.rect.y += ly; return; }
-    for (const [i, k] of w) { const [lx, ly] = ev.toLocal(o.parent, s.pts[i * 2], s.pts[i * 2 + 1], dx * k, dy * k); tgt.form.d[i * 2] += lx; tgt.form.d[i * 2 + 1] += ly; }
+    for (const [i, k] of w) { const [lx, ly] = invL(s.L, ev.toLocal(o.parent, s.pts[i * 2], s.pts[i * 2 + 1], dx * k, dy * k)); tgt.form.d[i * 2] += lx; tgt.form.d[i * 2 + 1] += ly; }
   } else {
     const h = ev.handles(o.id), s = ev.state.get(o.id); if (!h || !s) return;
     if (w.has(0)) { const [lx, ly] = ev.toLocal(o.parent, s.x, s.y, dx, dy); if (tgt.rest) { o.x += lx; o.y += ly; } else { tgt.form.x += lx; tgt.form.y += ly; } }
@@ -279,45 +281,139 @@ function startBrush(e, m0) {
 function xfSet() { const out = new Set(), walk = (id) => { if (out.has(id)) return; const o = obj(id); if (!o) return; out.add(id); if (!isMesh(o)) for (const c of childrenOf(M, id)) walk(c.id); }; sel.forEach(walk); return [...out].map(obj); }
 function xfCenter(objs) { const e0 = restEval(); let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (const o of objs) { const h = isMesh(o) ? e0.drawList.find((d) => d.mesh.id === o.id)?.pts : e0.handles(o.id); if (!h) continue; for (let i = 0; i < h.length; i += 2) { x0 = Math.min(x0, h[i]); x1 = Math.max(x1, h[i]); y0 = Math.min(y0, h[i + 1]); y1 = Math.max(y1, h[i + 1]); } } return [(x0 + x1) / 2, (y0 + y1) / 2]; }
 // fn(x, y) -> [x, y] para pontos; vec(dx, dy) -> [dx, dy] para as diferenças guardadas nas chaves
+// Forma base: aplica fn (pontos) e vec (diferenças) na base de cada objeto, mantendo as chaves coerentes.
 function xfApply(objs, fn, vec) {
   for (const o of objs) {
-    if (isMesh(o)) { for (let i = 0; i < o.verts.length; i += 2) [o.verts[i], o.verts[i + 1]] = fn(o.verts[i], o.verts[i + 1]); for (const k of Object.values(o.keys)) for (const f of k.forms) for (let i = 0; i < f.d.length; i += 2) [f.d[i], f.d[i + 1]] = vec(f.d[i], f.d[i + 1]); }
-    else if (o.type === 'warp') { const [ax, ay] = fn(o.rect.x, o.rect.y), [bx, by] = fn(o.rect.x + o.rect.w, o.rect.y + o.rect.h), [cx, cy] = [(ax + bx) / 2, (ay + by) / 2], [w, h] = vec(o.rect.w, o.rect.h).map(Math.abs); const sw = Math.hypot(...vec(o.rect.w, 0)) / o.rect.w || 1; o.rect = { x: cx - (o.rect.w * sw) / 2, y: cy - (o.rect.h * sw) / 2, w: o.rect.w * sw, h: o.rect.h * sw }; void w; void h; for (const k of Object.values(o.keys)) for (const f of k.forms) for (let i = 0; i < f.d.length; i += 2) [f.d[i], f.d[i + 1]] = [f.d[i] * sw, f.d[i + 1] * sw]; }
-    else { [o.x, o.y] = fn(o.x, o.y); for (const k of Object.values(o.keys)) for (const f of k.forms) [f.x, f.y] = vec(f.x, f.y); }
+    const forms = [...Object.values(o.keys).flatMap((k) => k.forms), ...Object.values(o.combo || {}).flatMap((c) => c.forms)];
+    if (o.pivot) o.pivot = fn(...o.pivot);
+    if (isMesh(o)) { for (let i = 0; i < o.verts.length; i += 2) [o.verts[i], o.verts[i + 1]] = fn(o.verts[i], o.verts[i + 1]); for (const f of forms) { for (let i = 0; i < f.d.length; i += 2) [f.d[i], f.d[i + 1]] = vec(f.d[i], f.d[i + 1]); if (f.t) [f.t.x, f.t.y] = vec(f.t.x, f.t.y); } }
+    else if (o.type === 'warp') {
+      const r = o.rect, cs = [[r.x, r.y], [r.x + r.w, r.y], [r.x, r.y + r.h], [r.x + r.w, r.y + r.h]].map(([x, y]) => fn(x, y)), xs = cs.map((c) => c[0]), ys = cs.map((c) => c[1]);
+      const x = Math.min(...xs), y = Math.min(...ys), w = Math.max(...xs) - x || 1, h = Math.max(...ys) - y || 1, kx = w / r.w, ky = h / r.h; o.rect = { x, y, w, h };
+      for (const f of forms) { for (let i = 0; i < f.d.length; i += 2) { f.d[i] *= kx; f.d[i + 1] *= ky; } if (f.t) { f.t.x *= kx; f.t.y *= ky; } }
+    } else { [o.x, o.y] = fn(o.x, o.y); for (const f of forms) [f.x, f.y] = vec(f.x, f.y); }
   }
   rebuild(); changed();
 }
-function startXf(m0) {
-  const objs = xfSet(); if (!objs.length) return toast('Escolha as peças (toque nelas com Várias ligado, ou na lista).');
-  snap(); let lastM = m0;
-  drag = { move: (_, p) => { const m = toM(p), dx = m[0] - lastM[0], dy = m[1] - lastM[1]; lastM = m; xfApply(objs, (x, y) => [x + dx, y + dy], (x, y) => [x, y]); } };
+// ---------- Transformar com alças: grava no keyform atual (ou na base, sem parâmetro) ----------
+let xfMode = 'scale', xfLock = true, xfPiv = null, xfPivSel = '';
+const invL = (L, v) => { if (!L) return v; const [a, b, c, d] = L, det = a * d - b * c || 1e-9; return [(d * v[0] - b * v[1]) / det, (-c * v[0] + a * v[1]) / det]; };
+const pair2 = (p) => { const l = A.linked(M, p); return l.length === 2 ? l.find((x) => x !== p) : null; };
+function keyMode() { const p = activeP(); return !!(p && Math.abs((shown[p.id] ?? p.def) - p.def) > 1e-6); }
+// Valor do parâmetro (ou da grade 2D) fora de qualquer keyform?
+function needsKey() {
+  const p = activeP(); if (!p || editExp || !offDef(p) || autoKey) return false; const q = pair2(p);
+  if (q && offDef(q)) return !(A.onGrid(M, p, curV(p)) && A.onGrid(M, q, curV(q)));
+  return !A.onGrid(M, p, curV(p)) && selObjs().some((o) => keyIndex(o, p, curV(p)) < 0);
 }
-function xfTurn(deg, k = 1) {
-  const objs = xfSet(); if (!objs.length) return toast('Escolha as peças primeiro.'); snap();
-  const [cx, cy] = xfCenter(objs), a = (deg * Math.PI) / 180, c = Math.cos(a) * k, s = Math.sin(a) * k;
-  xfApply(objs, (x, y) => [cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c], (x, y) => [x * c - y * s, x * s + y * c]);
+function markHere() { const p = activeP(); for (const x of [p, pair2(p)]) if (x && offDef(x) && !A.onGrid(M, x, curV(x))) (x.keysAt ||= []).push(+curV(x).toFixed(6)); }
+function createHere() {
+  const p = activeP(); if (!p) return; snap(); markHere(); const q = pair2(p);
+  for (const o of selObjs()) { if (q && offDef(q)) { const [X, Y] = A.linked(M, p); A.gridForm(M, o, X, Y, curV(X), curV(Y)); } else addKey(o, p, curV(p)); }
+  afterEdit(`Keyform criado em ${p.name} = ${num(curV(p))}${q && offDef(q) ? ` × ${q.name} = ${num(curV(q))}` : ''}.`);
+}
+function xfBox() {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const o of selObjs()) { const h = isMesh(o) ? item(o.id)?.pts : ev.handles(o.id); if (!h) continue; for (let i = 0; i < h.length; i += 2) { x0 = Math.min(x0, h[i]); x1 = Math.max(x1, h[i]); y0 = Math.min(y0, h[i + 1]); y1 = Math.max(y1, h[i + 1]); } }
+  if (!isFinite(x0)) return null; if (x1 - x0 < 2) { x0 -= 1; x1 += 1; } if (y1 - y0 < 2) { y0 -= 1; y1 += 1; } return { x0, y0, x1, y1 };
+}
+function xfPivot(b) { if (xfPivSel !== sel.join()) { xfPiv = null; xfPivSel = sel.join(); } return xfPiv || [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2]; }
+function xfHandles(b) { let [X0, Y0] = toS(b.x0, b.y0), [X1, Y1] = toS(b.x1, b.y1); const grow = (a, z) => { const m = (a + z) / 2, h = Math.max(36, (z - a) / 2); return [m - h, m + h]; }; [X0, X1] = grow(X0, X1); [Y0, Y1] = grow(Y0, Y1); // peças pequenas: alças com espaço para o dedo e a caneta
+  const mx = (X0 + X1) / 2, my = (Y0 + Y1) / 2; return { c: [[X0, Y0], [X1, Y0], [X1, Y1], [X0, Y1]], e: [[mx, Y0], [X1, my], [mx, Y1], [X0, my]], rot: [mx, Y0 - 34], piv: toS(...xfPivot(b)) }; }
+function xfOverlay() {
+  const b = xfBox(); if (!b) return; const H = xfHandles(b), [X0, Y0] = H.c[0], [X1, Y1] = H.c[2];
+  og.strokeStyle = keyMode() ? '#c81f42' : '#221d33'; og.lineWidth = 1.5; og.setLineDash([5, 4]); og.strokeRect(X0, Y0, X1 - X0, Y1 - Y0); og.setLineDash([]);
+  og.beginPath(); og.moveTo(H.e[0][0], Y0); og.lineTo(...H.rot); og.stroke();
+  for (const [x, y] of H.c) { og.fillStyle = '#fff'; og.strokeStyle = '#221d33'; og.lineWidth = 2; if (xfMode === 'distort') { og.beginPath(); og.moveTo(x, y - 8); og.lineTo(x + 8, y); og.lineTo(x, y + 8); og.lineTo(x - 8, y); og.closePath(); og.fill(); og.stroke(); } else { og.fillRect(x - 7, y - 7, 14, 14); og.strokeRect(x - 7, y - 7, 14, 14); } }
+  for (const [x, y] of H.e) { og.fillStyle = xfMode === 'skew' ? '#ffd23f' : '#fff'; og.fillRect(x - 6, y - 6, 12, 12); og.strokeRect(x - 6, y - 6, 12, 12); }
+  og.fillStyle = '#2ba084'; og.beginPath(); og.arc(...H.rot, 9, 0, 7); og.fill();
+  const [px, py] = H.piv; og.strokeStyle = '#c81f42'; og.lineWidth = 2; og.beginPath(); og.arc(px, py, 8, 0, 7); og.moveTo(px - 12, py); og.lineTo(px + 12, py); og.moveTo(px, py - 12); og.lineTo(px, py + 12); og.stroke();
+}
+const gApply = (G, x, y) => { const [a, b, c, d] = G.lin, [cx, cy] = G.c, X = x - cx, Y = y - cy; return [cx + a * X + b * Y + G.t[0], cy + c * X + d * Y + G.t[1]]; };
+const distW = (B, i, x, y) => { const u = clamp((x - B.x0) / (B.x1 - B.x0 || 1), 0, 1), v = clamp((y - B.y0) / (B.y1 - B.y0 || 1), 0, 1); return [(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v][i]; };
+// Prepara onde cada objeto grava: keyform (com parâmetro) ou base. null = bloqueado (aviso já mostrado).
+function xfTargets() {
+  if (!keyMode()) { if (M.lockRest) { toast('A forma padrão está travada (🔒 Padrão).'); return null; } return { rest: true }; }
+  const tg = selObjs().map((o) => [o, target(o)]);
+  if (tg.some(([, t]) => !t || t.locked || t.rest)) { toast('O valor está entre keyforms: nada foi gravado. Toque em "Criar keyform aqui" ou leve o controle até um keyform (◆).', 5000); opts(); return null; }
+  return { tg };
+}
+// Aplica um passo do gesto G. G: { lin, c, t, r (graus), sx, sy, kx, ky } ou { dist: { b, i, dx, dy } }.
+function xfDo(G, how) {
+  const W = (o, B) => { const h = handlesOf(o), w = new Map(); if (!h) return w; for (let i = 0; i < h.length; i += 2) { const k = distW(B, G.dist.i, h[i], h[i + 1]); if (k > 1e-4) w.set(i / 2, k); } return w; };
+  if (how.rest) {
+    if (G.dist) { for (const o of selObjs()) if (isMesh(o)) apply(o, { rest: true }, W(o, G.dist.b), G.dist.dx, G.dist.dy); stamp++; changed(); return; }
+    const [a, b, c, d] = G.lin; return xfApply(xfSet(), (x, y) => gApply(G, x, y), (x, y) => [a * x + b * y, c * x + d * y]);
+  }
+  for (const [o, t] of how.tg) {
+    if (G.dist) { if (o.type !== 'rot') apply(o, t, W(o, G.dist.b), G.dist.dx, G.dist.dy); continue; }
+    if (o.type === 'rot') { const h = ev.handles(o.id), s = ev.state.get(o.id); if (!h || !s) continue; const Q = gApply(G, h[0], h[1]), [lx, ly] = ev.toLocal(o.parent, s.x, s.y, Q[0] - h[0], Q[1] - h[1]); t.form.x += lx; t.form.y += ly; t.form.a += G.r || 0; t.form.s = (1 + t.form.s) * Math.sqrt((G.sx ?? 1) * (G.sy ?? 1)) - 1; continue; }
+    const T = isMesh(o) ? item(o.id)?.T : ev.state.get(o.id)?.T, pv = pivotOf(o), Pl = [pv[0] + (T?.x || 0), pv[1] + (T?.y || 0)], P = Float64Array.from(Pl); if (o.parent) ev.toModel(o.parent, P);
+    const Q = gApply(G, P[0], P[1]), [lx, ly] = ev.toLocal(o.parent, Pl[0], Pl[1], Q[0] - P[0], Q[1] - P[1]), ft = (t.form.t ||= T0());
+    ft.x += lx; ft.y += ly; ft.r += G.r || 0; ft.sx *= G.sx ?? 1; ft.sy *= G.sy ?? 1; ft.kx += G.kx || 0; ft.ky += G.ky || 0;
+  }
+  stamp++; changed();
+}
+const ID = [1, 0, 0, 1];
+function gesture(hit, b0, piv, last, m) {
+  const dx = m[0] - last[0], dy = m[1] - last[1], cx = (b0.x0 + b0.x1) / 2, cy = (b0.y0 + b0.y1) / 2;
+  const ratio = (a, l, n) => (Math.abs(l - a) < 1 ? 1 : clamp((n - a) / (l - a), 0.5, 2));
+  if (hit.k === 'move') return { lin: ID, c: [0, 0], t: [dx, dy] };
+  if (hit.k === 'rot') { const a0 = Math.atan2(last[1] - piv[1], last[0] - piv[0]), a1 = Math.atan2(m[1] - piv[1], m[0] - piv[0]), da = Math.atan2(Math.sin(a1 - a0), Math.cos(a1 - a0)), c = Math.cos(da), s = Math.sin(da); return { lin: [c, -s, s, c], c: piv, t: [0, 0], r: (da * 180) / Math.PI }; }
+  const C = [[b0.x0, b0.y0], [b0.x1, b0.y0], [b0.x1, b0.y1], [b0.x0, b0.y1]];
+  if (hit.k === 'c' && xfMode === 'distort') return { dist: { b: b0, i: hit.i, dx, dy } };
+  if (hit.k === 'c') {
+    const a = C[(hit.i + 2) % 4]; let fx = ratio(a[0], last[0], m[0]), fy = ratio(a[1], last[1], m[1]);
+    if (xfLock) { const f = clamp(Math.hypot(m[0] - a[0], m[1] - a[1]) / (Math.hypot(last[0] - a[0], last[1] - a[1]) || 1), 0.5, 2); fx = fy = f; }
+    if (fx <= 0.01 || fy <= 0.01) return null; return { lin: [fx, 0, 0, fy], c: a, t: [0, 0], sx: fx, sy: fy };
+  }
+  const i = hit.i, vert = i === 0 || i === 2; // 0 cima, 1 direita, 2 baixo, 3 esquerda
+  if (xfMode === 'skew') {
+    if (vert) { const ey = i === 0 ? b0.y0 : b0.y1, k = dx / (ey - cy || 1); return { lin: [1, k, 0, 1], c: [cx, cy], t: [0, 0], kx: k }; }
+    const ex = i === 1 ? b0.x1 : b0.x0, k = dy / (ex - cx || 1); return { lin: [1, 0, k, 1], c: [cx, cy], t: [0, 0], ky: k };
+  }
+  if (vert) { const ay = i === 0 ? b0.y1 : b0.y0, f = ratio(ay, last[1], m[1]); return f > 0.01 ? { lin: [1, 0, 0, f], c: [cx, ay], t: [0, 0], sy: f } : null; }
+  const ax = i === 1 ? b0.x0 : b0.x1, f = ratio(ax, last[0], m[0]); return f > 0.01 ? { lin: [f, 0, 0, 1], c: [ax, cy], t: [0, 0], sx: f } : null;
+}
+function startXf(m0, ps, e) {
+  if (!sel.length) return pickAt(ps, m0, e);
+  const b = xfBox(); if (!b) return; const H = xfHandles(b), d2 = (q) => (q[0] - ps[0]) ** 2 + (q[1] - ps[1]) ** 2, R2 = 18 ** 2; let hit = null;
+  if (d2(H.piv) < 81) hit = { k: 'piv' }; else if (d2(H.rot) < R2 * 1.5) hit = { k: 'rot' };
+  else { const ci = H.c.findIndex((q) => d2(q) < R2); if (ci >= 0) hit = { k: 'c', i: ci }; else { const ei = H.e.findIndex((q) => d2(q) < R2); if (ei >= 0) hit = { k: 'e', i: ei }; } }
+  if (!hit) { const [X0, Y0] = H.c[0], [X1, Y1] = H.c[2]; if (ps[0] > X0 - 8 && ps[0] < X1 + 8 && ps[1] > Y0 - 8 && ps[1] < Y1 + 8) hit = { k: 'move' }; else return pickAt(ps, m0, e); }
+  if (hit.k === 'piv') { drag = { move: (_, q) => { xfPiv = toM(q); xfPivSel = sel.join(); } }; return; }
+  const how = xfTargets(); if (!how) return;
+  snap(); const piv = xfPivot(b), b0 = { ...b }; let last = m0, any = false;
+  drag = { move: (_, q) => { const m = toM(q), G = gesture(hit, b0, piv, last, m); last = m; if (G) { xfDo(G, how); any = true; } }, end: () => { if (!any) undoL.pop(); syncKeys(); } };
+}
+function xfTurn(deg, k = 1, flip = null) {
+  if (!sel.length) return toast('Escolha as peças primeiro.'); const b = xfBox(); if (!b) return; const how = xfTargets(); if (!how) return; snap();
+  const c = xfPivot(b), a = (deg * Math.PI) / 180, co = Math.cos(a) * k, si = Math.sin(a) * k, [fx, fy] = flip || [1, 1];
+  xfDo({ lin: [co * fx, -si * fy, si * fx, co * fy], c, t: [0, 0], r: deg * fx * fy, sx: k * fx, sy: k * fy }, how); syncKeys();
 }
 
 // ---------- editar malha (forma de repouso; a textura acompanha) ----------
 function meshTool(o, p, m, e) {
   if (!isMesh(o)) return toast('Editar malha funciona só em peças com imagem.');
-  const it = item(o.id); if (!it) return; const tex = M.textures.find((t) => t.id === o.tex), near = nearestVertex(it.pts, m[0], m[1], (meshSub === 'add' ? 8 : 16) / view.k);
+  const it = item(o.id); if (!it) return;
+  if (meshSub === 'tri' || meshSub === 'untri') return triTool(o, it, m); const tex = M.textures.find((t) => t.id === o.tex), near = nearestVertex(it.pts, m[0], m[1], (meshSub === 'add' ? 8 : 16) / view.k);
   if (meshSub === 'del') {
     if (near < 0) return; if (o.verts.length / 2 <= 3) return toast('A malha precisa de pelo menos 3 pontos.');
-    snap(); const oldV = [...it.pts], oldT = o.tris, keep = [...Array(o.verts.length / 2).keys()].filter((i) => i !== near);
+    snap(); o.custom = true; const oldV = [...it.pts], oldT = o.tris, keep = [...Array(o.verts.length / 2).keys()].filter((i) => i !== near);
     o.verts = keep.flatMap((i) => [o.verts[i * 2], o.verts[i * 2 + 1]]); o.uv = keep.flatMap((i) => [o.uv[i * 2], o.uv[i * 2 + 1]]);
     const nv = keep.flatMap((i) => [oldV[i * 2], oldV[i * 2 + 1]]); o.tris = tri(nv, (cx, cy) => !!locate(oldV, oldT, cx, cy));
     remapMeshForms(o, keep.map((i) => ({ i }))); vsel.clear(); rebuild(); changed(); return;
   }
   if (meshSub === 'add' && near < 0) {
-    snap(); const oldV = [...it.pts], oldT = o.tris, n = o.verts.length / 2, loc = Float64Array.from(m); if (o.parent) inverseTo(ev, o.parent, loc);
+    snap(); o.custom = true; const oldV = [...it.pts], oldT = o.tris, n = o.verts.length / 2, loc = Float64Array.from(m); if (o.parent) inverseTo(ev, o.parent, loc);
     o.verts = [...o.verts, loc[0], loc[1]]; o.uv = [...o.uv, (m[0] - tex.x) / tex.w, (m[1] - tex.y) / tex.h];
     const nv = [...oldV, m[0], m[1]], edge = avgEdge(oldV, oldT) * 2.5;
     o.tris = tri(nv, (cx, cy, t) => !!locate(oldV, oldT, cx, cy) || (t.includes(n) && maxEdge(nv, t) < edge));
     const at = locate(oldV, oldT, m[0], m[1]); remapMeshForms(o, [...[...Array(n).keys()].map((i) => ({ i })), at ? { tri: at.tri, w: at.w } : { i: nearestVertex(oldV, m[0], m[1], 1e9) }]);
     rebuild(); changed(); return;
   }
-  if (near < 0) return;
+  if (near < 0) { if (meshSub === 'move') { lasso = [p]; drag = { move: (_, q) => lasso.push(q), end: () => { const poly = lasso; lasso = null; if (poly.length < 4) { if (!multi) vsel.clear(); return; } if (!multi && !e.shiftKey) vsel.clear(); for (let i = 0; i < it.pts.length; i += 2) if (inPoly(toS(it.pts[i], it.pts[i + 1]), poly)) vsel.add(i / 2); } }; } return; }
+  o.custom = true;
   if (!vsel.has(near)) { if (!multi) vsel.clear(); vsel.add(near); }
   snap(); let lastM = m;
   drag = { move: (_, q) => { const mm = toM(q), dx = mm[0] - lastM[0], dy = mm[1] - lastM[1]; lastM = mm; const uv = [...o.uv]; for (const i of vsel) { const [lx, ly] = ev.toLocal(o.parent, it.local[i * 2], it.local[i * 2 + 1], dx, dy); o.verts[i * 2] += lx; o.verts[i * 2 + 1] += ly; uv[i * 2] += dx / tex.w; uv[i * 2 + 1] += dy / tex.h; } o.uv = uv; }, end: () => changed() };
@@ -385,6 +481,7 @@ function opts() {
   const o = $('#opts'); o.classList.remove('banner'); o.hidden = false;
   if (mode !== 'model') { o.hidden = true; hint(''); return; }
   toolOpts(o);
+  if (['pts', 'brush', 'xf'].includes(tool) && needsKey()) o.prepend(el('span', { css: 'font-size:12.5px;font-weight:800;color:#a3123a' }, '⚠ Valor entre keyforms: nada será gravado.'), el('button', { className: 'primary', onclick: createHere }, 'Criar keyform aqui'));
   if (editExp) { o.classList.add('banner'); o.prepend(el('b', {}, `${editExp.icon} ${editExp.name}`), el('button', { className: 'primary', onclick: () => { const e = editExp; editExp = null; active = null; values[e.param] = 0; curExp = e; setMode('expr'); } }, icon('check'), 'Concluir')); hint('O que você deformar agora vale só para esta expressão.'); }
 }
 const edgeB = () => el('button', { pressed: protEdge, label: 'Proteger bordas: os pontos da borda da peça não se mexem', onclick: () => { protEdge = !protEdge; opts(); } }, '▢ Bordas');
@@ -394,13 +491,13 @@ function toolOpts(o) {
   const ak = el('button', { pressed: autoKey, onclick: () => { autoKey = !autoKey; opts(); } }, icon('key'), 'Chave automática'), ms = el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); } }, 'Várias');
   const p = activeP(), where = p && Math.abs((values[p.id] ?? p.def) - p.def) > 1e-6 ? `Editando: ${p.name} = ${num(values[p.id])}` : 'Editando a forma de repouso';
   if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), symB(), lockB(), edgeB(), ak);
-  else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover ponto'], ['del', 'Tirar ponto']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'));
+  else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover / laço'], ['del', 'Tirar ponto'], ['tri', 'Ligar 3 pontos'], ['untri', 'Tirar triângulo']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'), el('button', { onclick: () => smoothMesh() }, 'Suavizar'));
   else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), symB(), lockB(), edgeB(), ak);
-  else if (tool === 'xf') o.replaceChildren(ms, el('button', { onclick: () => xfTurn(-10) }, '↺ 10°'), el('button', { onclick: () => xfTurn(10) }, '↻ 10°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Arraste para mover'));
+  else if (tool === 'xf') o.replaceChildren(ms, ...[['scale', 'Escala'], ['skew', 'Inclinar'], ['distort', 'Distorcer cantos']].map(([k, t]) => el('button', { pressed: xfMode === k, onclick: () => { xfMode = k; opts(); } }, t)), el('button', { pressed: xfLock, label: 'Cantos mantêm a proporção', onclick: () => { xfLock = !xfLock; opts(); } }, xfLock ? '🔒 Proporção' : '🔓 Proporção'), el('button', { onclick: () => xfTurn(-15) }, '↺ 15°'), el('button', { onclick: () => xfTurn(15) }, '↻ 15°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('button', { onclick: () => xfTurn(0, 1, [-1, 1]) }, '⇋'), el('button', { onclick: () => { xfPiv = null; } }, 'Pivô no centro'));
   else if (tool === 'path') o.replaceChildren(el('label', {}, 'Espessura', el('input', { type: 'range', min: 2, max: 80, value: pathOpt.w, oninput: (e) => { pathOpt.w = +e.target.value; } })), el('label', { className: 'row', css: 'gap:4px' }, 'Cor', el('input', { type: 'color', value: pathOpt.color, oninput: (e) => { pathOpt.color = e.target.value; } })), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Desenhe um traço: vira uma peça em faixa (ArtPath) que dobra pelos pontos do meio.'));
   else if (tool === 'rot') o.replaceChildren(el('span', { css: 'font-size:13.5px;font-weight:700' }, 'Toque onde fica o pivô (a junta) das peças escolhidas.'));
   else o.replaceChildren(ms, el('button', { onclick: () => { sel = M.meshes.map((x) => x.id); ui(); } }, 'Todas as peças'), el('button', { onclick: () => { sel = []; ui(); } }, 'Nenhuma'));
-  hint(tool === 'xf' ? 'Transformar: move, gira e muda o tamanho das peças escolhidas (e do que estiver dentro delas), na forma de repouso.' : tool === 'mesh' ? 'Editar malha: mostra a forma de repouso. Os pontos levam a imagem junto.' : ['pts', 'brush'].includes(tool) ? where : '');
+  hint(tool === 'xf' ? (needsKey() ? 'Valor entre keyforms: leve o controle até um ◆ ou toque em "Criar keyform aqui".' : keyMode() ? `Transformar no keyform ${activeP().name} = ${num(curV(activeP()))}: só este ponto muda.` : 'Transformar a forma base (sem parâmetro): move, gira, escala, inclina; alça redonda de cima = girar, círculo = pivô.') : tool === 'mesh' ? 'Editar malha: mostra a forma de repouso. Os pontos levam a imagem junto.' : ['pts', 'brush'].includes(tool) ? where : '');
 }
 
 // árvore de peças
@@ -446,7 +543,8 @@ function props(o) {
       field('Mistura', select([['normal', 'Normal'], ['multiply', 'Multiplicar'], ['add', 'Somar luz']], o.blend || 'normal', (v) => { snap(); o.blend = v; changed(); })),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Ordem'), el('button', { label: 'Para frente', onclick: () => zMove(o, 1) }, icon('up')), el('button', { label: 'Para trás', onclick: () => zMove(o, -1) }, icon('down')), el('span', { className: 'soft', css: 'font-size:12px' }, 'z ' + Math.round(o.z))),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => pickMask(o) }, 'Recorte: ' + (masks.length ? masks.join(', ').slice(0, 26) : 'nenhum')), masks.length ? el('button', { pressed: !!o.maskInvert, onclick: () => { snap(); o.maskInvert = !o.maskInvert; right(); changed(); } }, 'Inverter') : null),
-      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Malha'), el('button', { onclick: () => remeshSel(0.65) }, 'Mais pontos'), el('button', { onclick: () => remeshSel(1.5) }, 'Menos pontos')),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Malha'), el('button', { onclick: () => remeshSel(0.65) }, 'Mais pontos'), el('button', { onclick: () => remeshSel(1.5) }, 'Menos pontos'), o.custom ? el('span', { className: 'soft', css: 'font-size:12px' }, 'personalizada') : el('button', { label: 'Converter em malha personalizada (protege da malha automática)', onclick: () => { snap(); o.custom = true; right(); changed(); } }, 'Tornar personalizada')),
+      el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => { meshClip = copyMesh(o); toast('Malha copiada.'); right(); } }, 'Copiar malha'), el('button', { disabled: !meshClip, onclick: () => pasteMesh(o) }, 'Colar malha'), el('button', { onclick: () => mirrorMesh(o) }, 'Espelhar malha'), el('button', { onclick: () => dupPiece(o) }, 'Duplicar peça')),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Cores'), colorIn('Multiply', o.mul || [1, 1, 1], (c) => { o.mul = c; }), colorIn('Screen', o.scr || [0, 0, 0], (c) => { o.scr = c; }), el('button', { onclick: () => { snap(); delete o.mul; delete o.scr; right(); changed(); } }, 'Limpar')),
       glueBlock(o), skinBlock(o), hitBlock(o));
   } else if (o.type === 'warp') {
@@ -465,9 +563,9 @@ async function pickMask(o) {
 }
 async function remeshSel(k) {
   const ms = sel.map(obj).filter(isMesh); if (!ms.length) return toast('Escolha uma peça com imagem.');
-  if (ms.some((x) => Object.keys(x.keys).length) && !(await confirmBox('Refazer a malha?', 'As formas guardadas nas chaves destas peças serão perdidas. Dá para desfazer.', 'Refazer'))) return;
+  if (ms.some((x) => Object.keys(x.keys).length || x.custom) && !(await confirmBox('Refazer a malha?', (ms.some((x) => x.custom) ? 'Há malha personalizada: ela será trocada pela automática. ' : '') + 'As formas guardadas nas chaves destas peças serão perdidas. Dá para desfazer.', 'Refazer'))) return;
   snap(); const b = busy('Refazendo a malha…');
-  try { for (const x of ms) { const par = x.parent; await S.remesh(M, x, k); if (par) reparent(M, x, par); } rebuild(); R.prune([]); vsel.clear(); changed(); }
+  try { for (const x of ms) { const par = x.parent; await S.remesh(M, x, k); delete x.custom; delete x.skin; if (M.glue) M.glue = M.glue.filter((g) => g.a !== x.id && g.b !== x.id); if (par) reparent(M, x, par); } rebuild(); R.prune([]); vsel.clear(); changed(); }
   catch (e) { toast(e.message); } b.done(); ui();
 }
 
@@ -476,6 +574,7 @@ function paramsBlock() {
   const o = prim(), groups = new Map(); for (const p of M.params) { if (p.exp && !(editExp && p.id === editExp.param)) continue; const g = p.group || 'meus'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(p); }
   return [el('h3', {}, 'Parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { for (const p of M.params) values[p.id] = p.def; active = null; right(); opts(); } }, 'Zerar'), el('button', { onclick: keywordsDialog }, 'Palavras'), el('button', { onclick: batchDialog }, 'Lote'), el('button', { onclick: validateDialog }, 'Validar'), el('button', { onclick: () => newParamDialog() }, icon('plus'), 'Novo'))),
     !o && el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, 'Escolha uma peça para ver e criar as chaves dela.'),
+    ...pads2D(),
     el('input', { type: 'search', placeholder: 'Buscar parâmetro (nome ou ID)', css: 'width:100%;margin-bottom:6px', oninput: (e) => { const q = e.target.value.toLowerCase().trim(); for (const r of $('#right').querySelectorAll('.prm')) { const p = P(r.dataset.pid); r.hidden = !!q && !(p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)); } for (const d of $('#right').querySelectorAll('details.pg')) { const any = [...d.querySelectorAll('.prm')].some((r) => !r.hidden); d.hidden = !any; if (q) d.open = any; } } }),
     ...[...groups].map(([g, l]) => { const d = el('details', { className: 'pg', open: openGroups.has(g) || l.some((p) => p.id === active), ontoggle: () => (d.open ? openGroups.add(g) : openGroups.delete(g)) }, el('summary', {}, g), ...l.map((p) => paramRow(p, o))); return d; })];
 }
@@ -812,7 +911,6 @@ function keyBlock(p) {
   const cs = o ? A.combosOf(o, p.id) : [];
   for (const c of cs) box.append(el('div', { className: 'row', css: 'margin-top:6px;font-size:12.5px' }, el('b', {}, `4 cantos: ${P(c.a)?.name} × ${P(c.b)?.name}`), el('span', { className: 'soft' }, `${c.ax.length}×${c.bx.length} pontos`),
     el('button', { onclick: () => { values[c.a] = P(c.a).max; values[c.b] = P(c.b).max; right(); } }, 'Ir a um canto'), el('button', { className: 'danger', onclick: async () => { if (!(await confirmBox('Apagar a combinação?', 'Tira as correções dos 4 cantos desta peça. As chaves de cada parâmetro ficam.'))) return; snap(); delete o.combo[c.a + '|' + c.b]; afterEdit('Combinação apagada.'); } }, 'Apagar')));
-  const lk = A.linked(M, p); if (lk.length === 2) box.append(xyPad(lk[0], lk[1]));
   return box;
 }
 function afterEdit(msg) { rebuild(); right(); left(); opts(); changed(); if (msg) toast(msg); }
@@ -845,12 +943,29 @@ async function linkDialog(p) {
     el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Vincular'), el('button', { onclick: () => c() }, 'Cancelar'))]);
   if (!r || ch.size < 2) return; snap(); A.link(M, [...ch]); right(); changed(); toast('Vinculados. Desvincule quando quiser.');
 }
+// Controlador 2D de dois parâmetros vinculados: grade nas posições dos keyforms, ponto vermelho, valores editáveis.
+function pads2D() { const seen = new Set(), out = []; for (const p of M.params) { if (!p.link || seen.has(p.link)) continue; seen.add(p.link); const l = A.linked(M, p); if (l.length === 2) out.push(xyPad(l[0], l[1])); } return out; }
 function xyPad(a, b) {
-  const c = el('canvas', { width: 180, height: 180, css: 'width:180px;height:180px;border-radius:12px;background:#edf3f6;touch-action:none;display:block;margin:8px auto 0' }), g = c.getContext('2d');
-  const draw = () => { g.clearRect(0, 0, 180, 180); g.fillStyle = '#c9d3da'; g.fillRect(90, 0, 1, 180); g.fillRect(0, 90, 180, 1); const x = ((curV(a) - a.min) / (a.max - a.min)) * 180, y = 180 - ((curV(b) - b.min) / (b.max - b.min)) * 180; g.fillStyle = '#c81f42'; g.beginPath(); g.arc(x, y, 9, 0, 7); g.fill(); };
-  const set = (e) => { const r = c.getBoundingClientRect(); values[a.id] = clamp(a.min + ((e.clientX - r.left) / r.width) * (a.max - a.min), a.min, a.max); values[b.id] = clamp(b.max - ((e.clientY - r.top) / r.height) * (b.max - b.min), b.min, b.max); draw(); };
-  c.onpointerdown = (e) => { c.setPointerCapture(e.pointerId); set(e); c.onpointermove = set; }; c.onpointerup = () => { c.onpointermove = null; right(); };
-  draw(); return el('div', {}, el('p', { className: 'soft', css: 'font-size:12px;margin:8px 0 0;text-align:center' }, `X: ${a.name} · Y: ${b.name}`), c);
+  const S = 200, P = 16, N = S + P * 2, cv = el('canvas', { width: N, height: N, css: `width:${N}px;height:${N}px;touch-action:none;display:block;margin:6px auto 0;background:#edf3f6;border-radius:12px` }), g = cv.getContext('2d');
+  const gx = A.gridVals(M, a), gy = A.gridVals(M, b), X = (v) => P + ((v - a.min) / (a.max - a.min)) * S, Y = (v) => P + S - ((v - b.min) / (b.max - b.min)) * S, o = prim();
+  const draw = () => {
+    g.clearRect(0, 0, N, N); g.strokeStyle = '#9fb0bd'; g.lineWidth = 1; g.beginPath(); for (const x of gx) { g.moveTo(X(x), P); g.lineTo(X(x), P + S); } for (const y of gy) { g.moveTo(P, Y(y)); g.lineTo(P + S, Y(y)); } g.stroke();
+    for (const x of gx) for (const y of gy) { const has = o && A.hasGridData(o, a, b, x, y); g.fillStyle = has ? '#221d33' : '#fff'; g.strokeStyle = '#221d33'; g.lineWidth = 1.5; g.beginPath(); g.arc(X(x), Y(y), 5, 0, 7); g.fill(); g.stroke(); }
+    g.fillStyle = '#e0173d'; g.beginPath(); g.arc(X(curV(a)), Y(curV(b)), 7, 0, 7); g.fill();
+  };
+  const at = (e) => { const r = cv.getBoundingClientRect(), px = ((e.clientX - r.left) * N) / r.width, py = ((e.clientY - r.top) * N) / r.height; let va = a.min + ((px - P) / S) * (a.max - a.min), vb = b.min + ((S + P - py) / S) * (b.max - b.min); for (const x of gx) if (Math.abs(X(x) - px) < 9) va = x; for (const y of gy) if (Math.abs(Y(y) - py) < 9) vb = y; return [clamp(va, a.min, a.max), clamp(vb, b.min, b.max)]; };
+  const set = (e) => { const [va, vb] = at(e); values[a.id] = va; values[b.id] = vb; if (active !== a.id && active !== b.id) active = a.id; ia.value = num(va, 3); ib.value = num(vb, 3); draw(); opts(); };
+  cv.onpointerdown = (e) => { e.preventDefault(); try { cv.setPointerCapture(e.pointerId); } catch {} set(e); cv.onpointermove = set; };
+  cv.onpointerup = cv.onpointercancel = () => { cv.onpointermove = null; right(); };
+  const numIn = (p) => el('input', { type: 'number', step: 'any', value: num(curV(p), 3), css: 'width:84px', onchange: (e) => { values[p.id] = clamp(+e.target.value || 0, p.min, p.max); if (active !== a.id && active !== b.id) active = a.id; right(); opts(); } }), ia = numIn(a), ib = numIn(b);
+  draw();
+  return el('div', { className: 'box', css: 'margin:0 0 10px;padding:8px' },
+    el('div', { className: 'row', css: 'font-size:12.5px;font-weight:800;justify-content:space-between' }, el('span', {}, '🔗 X: ' + a.name), ia), el('div', { className: 'row', css: 'font-size:12.5px;font-weight:800;justify-content:space-between' }, el('span', {}, '↕ Y: ' + b.name), ib), cv,
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => { snap(); a.linkAxis = 1; b.linkAxis = 0; right(); changed(); } }, '⇄ Trocar eixos'),
+      el('button', { onclick: () => { snap(); let n = 0; for (const p of [a, b]) if (!A.onGrid(M, p, curV(p))) { (p.keysAt ||= []).push(+curV(p).toFixed(6)); n++; } if (!n) { undoL.pop(); return toast('O ponto vermelho já está nas linhas da grade.'); } afterEdit('Linha de keyform acrescentada.'); } }, '+ Linha aqui'),
+      el('button', { onclick: () => { snap(); let n = 0; for (const p of [a, b]) { const i = (p.keysAt || []).findIndex((x) => Math.abs(x - curV(p)) < 1e-4); if (i >= 0) { p.keysAt.splice(i, 1); n++; } } if (!n) { undoL.pop(); return toast('Só dá para tirar linhas criadas com "+ Linha aqui" (as chaves das peças ficam).'); } afterEdit('Linha tirada.'); } }, '− Linha'),
+      el('button', { onclick: () => { snap(); A.unlink(M, a); right(); changed(); toast('Desvinculados. Os keyforms e a grade continuam guardados.'); } }, 'Desvincular')),
+    el('p', { className: 'soft', css: 'font-size:11.5px;margin:4px 0 0' }, 'Cada cruzamento é um keyform (X×Y); bolinha escura = tem forma guardada na peça escolhida. Toque num cruzamento e use Transformar, Pontos ou Deformar.'));
 }
 async function batchDialog() {
   const ch = new Set(), d = { group: '', interp: '' };
@@ -950,3 +1065,48 @@ function hitAt(m) {
   for (let i = list.length - 1; i >= 0; i--) { const it = list[i], h = it.mesh.hit; if (!h || it.op < 0.05 || !locate(it.pts, it.mesh.tris, m[0], m[1])) continue; const e = M.expressions.find((x) => x.id === h.exp); if (e) { trigger(e, { hold: 1.5 }); toast(e.name, 900); return true; } }
   return false;
 }
+
+
+// ====================== Malhas personalizadas: triangulação manual, copiar/colar, espelhar, duplicar, suavizar ======================
+let meshClip = null, triBuf = [];
+function triTool(o, it, m) {
+  if (meshSub === 'untri') {
+    const at = locate(it.pts, o.tris, m[0], m[1]); if (!at) return; if (o.tris.length <= 3) return toast('A malha precisa de pelo menos um triângulo.');
+    const key = [...at.tri].sort().join(); let k = -1; for (let i = 0; i < o.tris.length; i += 3) if ([o.tris[i], o.tris[i + 1], o.tris[i + 2]].sort().join() === key) { k = i; break; }
+    if (k < 0) return; snap(); o.tris = [...o.tris.slice(0, k), ...o.tris.slice(k + 3)]; o.custom = true; rebuild(); changed(); return;
+  }
+  const v = nearestVertex(it.pts, m[0], m[1], 18 / view.k); if (v < 0) return toast('Toque em pontos da malha (três, um de cada vez).');
+  if (!triBuf.includes(v)) triBuf.push(v); vsel = new Set(triBuf); if (triBuf.length < 3) return;
+  const t = triBuf; triBuf = []; vsel.clear(); const key = [...t].sort().join();
+  for (let i = 0; i < o.tris.length; i += 3) if ([o.tris[i], o.tris[i + 1], o.tris[i + 2]].sort().join() === key) return toast('Esse triângulo já existe.');
+  snap(); o.tris = [...o.tris, ...t]; o.custom = true; rebuild(); changed(); toast('Triângulo ligado.', 1200);
+}
+const texOf = (o) => M.textures.find((t) => t.id === o.tex);
+function uvAt(o, oldV, oldT, oldUv, x, y) {
+  const at = locate(oldV, oldT, x, y); if (at) return [0, 1].map((c) => at.tri.reduce((s, v, k) => s + oldUv[v * 2 + c] * at.w[k], 0));
+  const n = nearestVertex(oldV, x, y, 1e9), t = texOf(o); return [oldUv[n * 2] + (x - oldV[n * 2]) / t.w, oldUv[n * 2 + 1] + (y - oldV[n * 2 + 1]) / t.h];
+}
+// Troca a geometria de repouso da malha, mantendo a imagem no lugar e as formas das chaves (reamostradas).
+function setGeometry(o, verts, tris) {
+  const oldV = o.verts, oldT = o.tris, oldUv = o.uv, map = [], uv = [];
+  for (let i = 0; i < verts.length; i += 2) { const x = verts[i], y = verts[i + 1], at = locate(oldV, oldT, x, y); map.push(at ? { tri: at.tri, w: at.w } : { i: nearestVertex(oldV, x, y, 1e9) }); uv.push(...uvAt(o, oldV, oldT, oldUv, x, y)); }
+  remapMeshForms(o, map); o.verts = verts; o.tris = tris; o.uv = uv; o.custom = true; delete o.skin; if (M.glue) M.glue = M.glue.filter((g) => g.a !== o.id && g.b !== o.id);
+}
+const bboxOf = (v) => { let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (let i = 0; i < v.length; i += 2) { x0 = Math.min(x0, v[i]); x1 = Math.max(x1, v[i]); y0 = Math.min(y0, v[i + 1]); y1 = Math.max(y1, v[i + 1]); } return { x0, y0, w: x1 - x0 || 1, h: y1 - y0 || 1 }; };
+function copyMesh(o) { const b = bboxOf(o.verts); return { v: o.verts.map((x, i) => (i % 2 ? (x - b.y0) / b.h : (x - b.x0) / b.w)), t: [...o.tris], name: o.name }; }
+function pasteMesh(o) {
+  if (!meshClip) return; snap(); const b = bboxOf(o.verts); setGeometry(o, meshClip.v.map((u, i) => (i % 2 ? b.y0 + u * b.h : b.x0 + u * b.w)), [...meshClip.t]);
+  vsel.clear(); afterEdit(`Malha de ${meshClip.name} colada (encaixada no tamanho desta peça).`);
+}
+function mirrorMesh(o) { snap(); const b = bboxOf(o.verts), cx = b.x0 + b.w / 2; setGeometry(o, o.verts.map((x, i) => (i % 2 ? x : 2 * cx - x)), [...o.tris]); vsel.clear(); afterEdit('Malha espelhada (a imagem continua igual; os pontos ficaram simétricos).'); }
+function dupPiece(o) { snap(); const c = structuredClone(o); c.id = 'm-' + uid(); c.name = o.name + ' (cópia)'; c.z = o.z + 1; delete c.hit; M.meshes.push(c); sel = [c.id]; afterEdit('Peça duplicada (mesma imagem, malha e chaves).'); }
+function smoothMesh() {
+  const o = prim(); if (!isMesh(o)) return toast('Escolha uma peça com imagem.'); const n = o.verts.length / 2, nb = Array.from({ length: n }, () => new Set()), t = o.tris, tex = texOf(o);
+  for (let i = 0; i < t.length; i += 3) for (const [a, b] of [[t[i], t[i + 1]], [t[i + 1], t[i + 2]], [t[i + 2], t[i]]]) { nb[a].add(b); nb[b].add(a); }
+  const edge = A.boundaryVerts(o), idx = (vsel.size ? [...vsel] : [...Array(n).keys()]).filter((i) => !edge.has(i)); if (!idx.length) return toast('Nada para suavizar (as bordas ficam como estão).');
+  snap(); const v = [...o.verts], uv = [...o.uv];
+  for (const i of idx) { let x = 0, y = 0; for (const j of nb[i]) { x += o.verts[j * 2]; y += o.verts[j * 2 + 1]; } const k = nb[i].size || 1, dx = (x / k - o.verts[i * 2]) * 0.5, dy = (y / k - o.verts[i * 2 + 1]) * 0.5; v[i * 2] += dx; v[i * 2 + 1] += dy; uv[i * 2] += dx / tex.w; uv[i * 2 + 1] += dy / tex.h; }
+  o.verts = v; o.uv = uv; o.custom = true; afterEdit(`${idx.length} ponto(s) suavizados (bordas protegidas).`);
+}
+// Leitura para testes automáticos (não altera nada).
+Object.defineProperty(window, '__rig', { value: { model: () => M, item: (id) => item(id), view: () => ({ ...view }), values: () => ({ ...values }), sel: () => [...sel] } });

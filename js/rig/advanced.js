@@ -1,13 +1,13 @@
 // Ferramentas avançadas de rigging, sem DOM (testáveis):
 // Copy/Paste/Blend Form de UMA chave (keyform), espelhamento, combinações de dois parâmetros (4 cantos),
 // vinculação, validação, e edição de keyframes da timeline (que é outra coisa: valores no tempo).
-import { addKey, keyIndex, emptyForm, formSize, warpRest, clamp, sampleKey } from './engine.js';
+import { addKey, keyIndex, emptyForm, formSize, warpRest, clamp, sampleKey, lerpT, isIdT } from './engine.js';
 
 const isMesh = (o) => !o.type;
 // ---------- Keyform: copiar só a forma de um ponto ----------
 // Propriedades que dá para escolher no "Colar especial".
-export const FORM_PROPS = { d: 'Vértices / grade', op: 'Opacidade', z: 'Ordem de desenho', mc: 'Cor Multiply', sc: 'Cor Screen', a: 'Rotação', xy: 'Posição', s: 'Escala' };
-export const propsOf = (o) => (o.type === 'rot' ? ['a', 'xy', 's'] : ['d', 'op', 'z', 'mc', 'sc']);
+export const FORM_PROPS = { t: 'Transformação (posição, rotação, escala, inclinação)', d: 'Vértices / grade', op: 'Opacidade', z: 'Ordem de desenho', mc: 'Cor Multiply', sc: 'Cor Screen', a: 'Rotação', xy: 'Posição', s: 'Escala' };
+export const propsOf = (o) => (o.type === 'rot' ? ['a', 'xy', 's'] : ['t', 'd', 'op', 'z', 'mc', 'sc']);
 
 // Forma atual de o no ponto (p, v): a chave exata, ou a interpolada (sem criar nada).
 export function formAt(o, p, v) {
@@ -28,7 +28,7 @@ export function mirrorForm(o, f, fx, fy) {
   if (o.type === 'rot') { if (fx !== fy) f.a = -f.a; if (fx) f.x = -f.x; if (fy) f.y = -f.y; return f; }
   const map = mirrorMap(o, fx, fy), d = f.d, out = new Array(d.length);
   for (let i = 0; i < map.length; i++) { const j = map[i]; out[i * 2] = d[j * 2] * (fx ? -1 : 1); out[i * 2 + 1] = d[j * 2 + 1] * (fy ? -1 : 1); }
-  f.d = out; return f;
+  f.d = out; if (f.t) { if (fx) { f.t.x = -f.t.x; } if (fy) f.t.y = -f.t.y; if (fx !== fy) { f.t.r = -f.t.r; f.t.kx = -f.t.kx; f.t.ky = -f.t.ky; } } return f;
 }
 // Para cada ponto, o ponto do lado oposto (no repouso).
 export function mirrorMap(o, fx = true, fy = false) {
@@ -45,6 +45,7 @@ export function pasteForm(o, p, v, src, { props = null, fx = false, fy = false, 
   const f = addKey(o, p, v), s = mirrorForm(o, src.form, fx, fy), use = new Set(props || propsOf(o)), mix = (a, b) => a + (b - a) * blend;
   if (o.type === 'rot') { if (use.has('a')) f.a = mix(f.a, s.a); if (use.has('xy')) { f.x = mix(f.x, s.x); f.y = mix(f.y, s.y); } if (use.has('s')) f.s = mix(f.s, s.s); return true; }
   if (use.has('d')) for (let i = 0; i < f.d.length; i++) f.d[i] = mix(f.d[i], s.d[i]);
+  if (use.has('t') && (s.t || f.t)) { const T = lerpT(f.t, s.t, blend); if (isIdT(T)) delete f.t; else f.t = T; }
   if (use.has('op')) f.op = mix(f.op, s.op); if (use.has('z')) f.z = mix(f.z, s.z);
   for (const c of ['mc', 'sc']) if (use.has(c) && (s[c] || f[c])) { const a = f[c] || [0, 0, 0], b = s[c] || [0, 0, 0]; f[c] = a.map((x, j) => mix(x, b[j])); }
   return true;
@@ -60,9 +61,9 @@ export function deleteAllKeys(o, p) { const had = !!o.keys[p.id]; delete o.keys[
 const comboId = (a, b) => a + '|' + b;
 export function combosOf(o, pid) { return Object.values(o.combo || {}).filter((c) => c.a === pid || c.b === pid); }
 // Cria a grade: mínimo, padrão, máximo + as chaves que cada parâmetro já tem no objeto. Começa sem correção.
-export function makeCombo(o, pa, pb) {
-  const pts = (p) => [...new Set([p.min, p.def, p.max, ...(o.keys[p.id]?.at || [])].map((x) => +x.toFixed(6)))].sort((x, y) => x - y);
-  const id = comboId(pa.id, pb.id), old = o.combo?.[id], ax = pts(pa), bx = pts(pb), forms = [];
+export function makeCombo(o, pa, pb, extraA = [], extraB = []) {
+  const pts = (p, ex) => [...new Set([p.min, p.def, p.max, ...(p.keysAt || []), ...ex, ...(o.keys[p.id]?.at || [])].map((x) => +x.toFixed(6)))].sort((x, y) => x - y);
+  const id = comboId(pa.id, pb.id), old = o.combo?.[id], ax = pts(pa, extraA), bx = pts(pb, extraB), forms = [];
   for (const b of bx) for (const a of ax) { const oi = old ? old.bx.indexOf(b) * old.ax.length + old.ax.indexOf(a) : -1; forms.push(old && old.ax.includes(a) && old.bx.includes(b) ? old.forms[oi] : emptyForm(o)); }
   (o.combo ||= {})[id] = { a: pa.id, b: pb.id, ax, bx, forms }; return o.combo[id];
 }
@@ -76,9 +77,34 @@ export function comboTarget(o, values, active) {
 }
 
 // ---------- vinculação (controlar juntos, sem fundir) ----------
-export function linked(m, p) { return p.link ? m.params.filter((q) => q.link === p.link) : [p]; }
+export function linked(m, p) { return p.link ? m.params.filter((q) => q.link === p.link).sort((a, b) => (a.linkAxis ?? 9) - (b.linkAxis ?? 9)) : [p]; }
+// ---------- grade 2D de dois parâmetros vinculados ----------
+const near = (a, b) => Math.abs(a - b) < 1e-4;
+// Posições de keyform de um parâmetro (nível do parâmetro): mín, padrão, máx, as marcadas (keysAt) e as chaves de qualquer objeto.
+export function gridVals(m, p) {
+  const s = new Set([p.min, p.def, p.max, ...(p.keysAt || [])]);
+  for (const o of [...m.meshes, ...m.deformers]) { for (const a of o.keys[p.id]?.at || []) s.add(a); for (const c of Object.values(o.combo || {})) { if (c.a === p.id) c.ax.forEach((x) => s.add(x)); if (c.b === p.id) c.bx.forEach((x) => s.add(x)); } }
+  return [...new Set([...s].map((x) => +x.toFixed(6)))].sort((a, b) => a - b);
+}
+export const onGrid = (m, p, v) => gridVals(m, p).some((x) => near(x, v));
+export function pairCombo(o, a, b) { return o.combo?.[a.id + '|' + b.id] || o.combo?.[b.id + '|' + a.id] || null; }
+// Forma do ponto (va, vb) da grade para o objeto; cria/expande a grade do objeto se o ponto existe no parâmetro.
+export function gridForm(m, o, a, b, va, vb) {
+  if (!onGrid(m, a, va) || !onGrid(m, b, vb)) return null;
+  let c = pairCombo(o, a, b); const [A, B] = c && c.a === b.id ? [b, a] : [a, b], [vA, vB] = A === a ? [va, vb] : [vb, va];
+  if (!c || !c.ax.some((x) => near(x, vA)) || !c.bx.some((x) => near(x, vB))) c = makeCombo(o, A, B, gridVals(m, A), gridVals(m, B));
+  const i = c.ax.findIndex((x) => near(x, vA)), j = c.bx.findIndex((x) => near(x, vB)); return { form: c.forms[j * c.ax.length + i], combo: c };
+}
+// O objeto tem forma guardada neste ponto da grade?
+export function hasGridData(o, a, b, va, vb) {
+  const da = near(va, a.def), db = near(vb, b.def); if (da && db) return true;
+  if (db) return keyIndex(o, a, va) >= 0; if (da) return keyIndex(o, b, vb) >= 0;
+  const c = pairCombo(o, a, b); if (!c) return false; const [vA, vB] = c.a === a.id ? [va, vb] : [vb, va], i = c.ax.findIndex((x) => near(x, vA)), j = c.bx.findIndex((x) => near(x, vB));
+  if (i < 0 || j < 0) return false; const f = c.forms[j * c.ax.length + i]; return f.d ? f.d.some((x) => x) || !isIdT(f.t) || !!f.op || !!f.z : !!(f.a || f.x || f.y || f.s);
+}
 // Move p para v e os vinculados na mesma proporção (cada um nos seus limites).
 export function moveLinked(m, values, p, v) {
+  if (linked(m, p).length === 2) { values[p.id] = v; return; } // dois vinculados = controlador 2D; os controles continuam independentes
   const r = (v - p.def) / ((v >= p.def ? p.max - p.def : p.def - p.min) || 1);
   for (const q of linked(m, p)) values[q.id] = q === p ? v : clamp(q.def + r * (r >= 0 ? q.max - q.def : q.def - q.min), q.min, q.max);
 }
