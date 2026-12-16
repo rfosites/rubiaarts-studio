@@ -1,0 +1,141 @@
+// Ferramentas avançadas de rigging, sem DOM (testáveis):
+// Copy/Paste/Blend Form de UMA chave (keyform), espelhamento, combinações de dois parâmetros (4 cantos),
+// vinculação, validação, e edição de keyframes da timeline (que é outra coisa: valores no tempo).
+import { addKey, keyIndex, emptyForm, formSize, warpRest, clamp, sampleKey } from './engine.js';
+
+const isMesh = (o) => !o.type;
+// ---------- Keyform: copiar só a forma de um ponto ----------
+// Propriedades que dá para escolher no "Colar especial".
+export const FORM_PROPS = { d: 'Vértices / grade', op: 'Opacidade', z: 'Ordem de desenho', mc: 'Cor Multiply', sc: 'Cor Screen', a: 'Rotação', xy: 'Posição', s: 'Escala' };
+export const propsOf = (o) => (o.type === 'rot' ? ['a', 'xy', 's'] : ['d', 'op', 'z', 'mc', 'sc']);
+
+// Forma atual de o no ponto (p, v): a chave exata, ou a interpolada (sem criar nada).
+export function formAt(o, p, v) {
+  if (!p) return emptyForm(o); const k = o.keys[p.id]; if (!k) return emptyForm(o);
+  const i = keyIndex(o, p, v); return structuredClone(i >= 0 ? k.forms[i] : sampleKey(o, k, v));
+}
+export function copyForms(objs, p, v) {
+  return { at: v, param: p?.id, items: objs.map((o) => ({ id: o.id, type: o.type || 'mesh', size: formSize(o), form: formAt(o, p, v) })) };
+}
+// Qual item do clipboard serve para o objeto: mesmo id, senão o primeiro do mesmo tipo e tamanho.
+export function clipFor(clip, o) {
+  const t = o.type || 'mesh', s = formSize(o);
+  return clip.items.find((c) => c.id === o.id && c.size === s) || clip.items.find((c) => c.type === t && c.size === s && (t !== 'warp' || true)) || null;
+}
+// Espelho de uma forma (diferenças) no próprio objeto: horizontal (fx) e/ou vertical (fy).
+export function mirrorForm(o, f, fx, fy) {
+  f = structuredClone(f); if (!fx && !fy) return f;
+  if (o.type === 'rot') { if (fx !== fy) f.a = -f.a; if (fx) f.x = -f.x; if (fy) f.y = -f.y; return f; }
+  const map = mirrorMap(o, fx, fy), d = f.d, out = new Array(d.length);
+  for (let i = 0; i < map.length; i++) { const j = map[i]; out[i * 2] = d[j * 2] * (fx ? -1 : 1); out[i * 2 + 1] = d[j * 2 + 1] * (fy ? -1 : 1); }
+  f.d = out; return f;
+}
+// Para cada ponto, o ponto do lado oposto (no repouso).
+export function mirrorMap(o, fx = true, fy = false) {
+  const r = o.type === 'warp' ? warpRest(o) : o.verts, n = r.length / 2; let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (let i = 0; i < n; i++) { x0 = Math.min(x0, r[i * 2]); x1 = Math.max(x1, r[i * 2]); y0 = Math.min(y0, r[i * 2 + 1]); y1 = Math.max(y1, r[i * 2 + 1]); }
+  const cx = x0 + x1, cy = y0 + y1, map = [];
+  for (let i = 0; i < n; i++) { const tx = fx ? cx - r[i * 2] : r[i * 2], ty = fy ? cy - r[i * 2 + 1] : r[i * 2 + 1]; let best = i, bd = Infinity; for (let j = 0; j < n; j++) { const dd = (r[j * 2] - tx) ** 2 + (r[j * 2 + 1] - ty) ** 2; if (dd < bd) { bd = dd; best = j; } } map.push(best); }
+  return map;
+}
+// Cola em (p, v): cria a chave se faltar; só troca as propriedades escolhidas; blend: 0..1 (Blend Form).
+// Nunca mexe em outras chaves nem no parâmetro.
+export function pasteForm(o, p, v, src, { props = null, fx = false, fy = false, blend = 1 } = {}) {
+  if (!src || src.size !== formSize(o)) return false;
+  const f = addKey(o, p, v), s = mirrorForm(o, src.form, fx, fy), use = new Set(props || propsOf(o)), mix = (a, b) => a + (b - a) * blend;
+  if (o.type === 'rot') { if (use.has('a')) f.a = mix(f.a, s.a); if (use.has('xy')) { f.x = mix(f.x, s.x); f.y = mix(f.y, s.y); } if (use.has('s')) f.s = mix(f.s, s.s); return true; }
+  if (use.has('d')) for (let i = 0; i < f.d.length; i++) f.d[i] = mix(f.d[i], s.d[i]);
+  if (use.has('op')) f.op = mix(f.op, s.op); if (use.has('z')) f.z = mix(f.z, s.z);
+  for (const c of ['mc', 'sc']) if (use.has(c) && (s[c] || f[c])) { const a = f[c] || [0, 0, 0], b = s[c] || [0, 0, 0]; f[c] = a.map((x, j) => mix(x, b[j])); }
+  return true;
+}
+// Espelha a chave de v para o lado oposto do parâmetro (ex.: virar a cabeça para a esquerda -> direita).
+export function mirrorKeyToOpposite(o, p, v) {
+  const w = p.def - (v - p.def); if (w < p.min - 1e-9 || w > p.max + 1e-9 || Math.abs(w - v) < 1e-9) return false;
+  return pasteForm(o, p, w, { size: formSize(o), form: formAt(o, p, v) }, { fx: true });
+}
+export function deleteAllKeys(o, p) { const had = !!o.keys[p.id]; delete o.keys[p.id]; for (const c in o.combo || {}) if (o.combo[c].a === p.id || o.combo[c].b === p.id) delete o.combo[c]; return had; }
+
+// ---------- combinação de dois parâmetros: quatro cantos e pontos intermediários ----------
+const comboId = (a, b) => a + '|' + b;
+export function combosOf(o, pid) { return Object.values(o.combo || {}).filter((c) => c.a === pid || c.b === pid); }
+// Cria a grade: mínimo, padrão, máximo + as chaves que cada parâmetro já tem no objeto. Começa sem correção.
+export function makeCombo(o, pa, pb) {
+  const pts = (p) => [...new Set([p.min, p.def, p.max, ...(o.keys[p.id]?.at || [])].map((x) => +x.toFixed(6)))].sort((x, y) => x - y);
+  const id = comboId(pa.id, pb.id), old = o.combo?.[id], ax = pts(pa), bx = pts(pb), forms = [];
+  for (const b of bx) for (const a of ax) { const oi = old ? old.bx.indexOf(b) * old.ax.length + old.ax.indexOf(a) : -1; forms.push(old && old.ax.includes(a) && old.bx.includes(b) ? old.forms[oi] : emptyForm(o)); }
+  (o.combo ||= {})[id] = { a: pa.id, b: pb.id, ax, bx, forms }; return o.combo[id];
+}
+// Forma de correção no ponto da grade (se os dois valores estiverem exatamente nele).
+export function comboTarget(o, values, active) {
+  for (const c of combosOf(o, active)) {
+    const i = c.ax.findIndex((x) => Math.abs(x - values[c.a]) < 1e-4), j = c.bx.findIndex((x) => Math.abs(x - values[c.b]) < 1e-4);
+    if (i >= 0 && j >= 0) return { form: c.forms[j * c.ax.length + i], combo: c, i, j };
+  }
+  return null;
+}
+
+// ---------- vinculação (controlar juntos, sem fundir) ----------
+export function linked(m, p) { return p.link ? m.params.filter((q) => q.link === p.link) : [p]; }
+// Move p para v e os vinculados na mesma proporção (cada um nos seus limites).
+export function moveLinked(m, values, p, v) {
+  const r = (v - p.def) / ((v >= p.def ? p.max - p.def : p.def - p.min) || 1);
+  for (const q of linked(m, p)) values[q.id] = q === p ? v : clamp(q.def + r * (r >= 0 ? q.max - q.def : q.def - q.min), q.min, q.max);
+}
+export function link(m, ids) { const g = 'L' + Date.now().toString(36); for (const p of m.params) if (ids.includes(p.id)) p.link = g; return g; }
+export function unlink(m, p) { const g = p.link; delete p.link; const rest = m.params.filter((q) => q.link === g); if (rest.length === 1) delete rest[0].link; }
+
+// Duplica um parâmetro com todas as chaves (novo ID).
+export function duplicateParam(m, p, id, name) {
+  const q = { ...structuredClone(p), id, name }; delete q.link; delete q.exp; m.params.splice(m.params.indexOf(p) + 1, 0, q);
+  for (const o of [...m.meshes, ...m.deformers]) if (o.keys[p.id]) o.keys[id] = structuredClone(o.keys[p.id]);
+  return q;
+}
+export const objectsWithKeys = (m, pid) => [...m.meshes, ...m.deformers].filter((o) => o.keys[pid] || combosOf(o, pid).length);
+
+// ---------- validação ----------
+export function validate(m, fix = false) {
+  const out = [], P = new Map(m.params.map((p) => [p.id, p])), ids = new Set();
+  for (const p of m.params) {
+    if (ids.has(p.id)) out.push(`ID repetido: ${p.id}`); ids.add(p.id);
+    if (!(p.min < p.max) || p.def < p.min || p.def > p.max) { out.push(`${p.name}: limites inválidos`); if (fix) { if (!(p.min < p.max)) p.max = p.min + 1; p.def = clamp(p.def, p.min, p.max); } }
+  }
+  for (const o of [...m.meshes, ...m.deformers]) {
+    for (const pid of Object.keys(o.keys)) {
+      const p = P.get(pid), k = o.keys[pid];
+      if (!p) { out.push(`${o.name}: chave de parâmetro apagado (${pid})`); if (fix) delete o.keys[pid]; continue; }
+      if (k.at.some((a) => a < p.min - 1e-9 || a > p.max + 1e-9)) { out.push(`${o.name}: chave fora dos limites de ${p.name}`); if (fix) { const keep = k.at.map((a, i) => (a >= p.min - 1e-9 && a <= p.max + 1e-9 ? i : -1)).filter((i) => i >= 0); k.at = keep.map((i) => k.at[i]); k.forms = keep.map((i) => k.forms[i]); if (!k.at.length) delete o.keys[pid]; } }
+      if (o.type !== 'rot' && k.forms?.some((f) => f.d.length !== formSize(o))) { out.push(`${o.name}: forma com tamanho errado em ${p.name}`); if (fix) delete o.keys[pid]; }
+    }
+    for (const [cid, c] of Object.entries(o.combo || {})) if (!P.has(c.a) || !P.has(c.b)) { out.push(`${o.name}: combinação com parâmetro apagado`); if (fix) delete o.combo[cid]; }
+  }
+  for (const g of m.glue || []) if (!m.meshes.some((x) => x.id === g.a) || !m.meshes.some((x) => x.id === g.b)) { out.push('Glue com malha apagada'); if (fix) m.glue = m.glue.filter((x) => x !== g); }
+  for (const t of m.tracking.map) if (!P.has(t.param)) out.push(`Rastreamento aponta para ${t.param}, que não existe`);
+  return out;
+}
+
+// ---------- timeline: keyframes (tempo, valor), diferente de keyform ----------
+// tracks: { paramId: [[t, v], ...] } em ordem de tempo.
+export function keysIn(l, t0, t1) { return l.filter(([t]) => t >= t0 - 1e-6 && t <= t1 + 1e-6); }
+export function copyKeys(l, t0, t1) { const k = keysIn(l, t0, t1); return k.map(([t, v]) => [t - t0, v]); }
+export function cutKeys(l, t0, t1) { const c = copyKeys(l, t0, t1); const rest = l.filter(([t]) => t < t0 - 1e-6 || t > t1 + 1e-6); l.splice(0, l.length, ...rest); return c; }
+// mode: 'keep' (valores originais), 'clamp' (limitar ao destino), 'scale' (proporcional entre os limites)
+export function pasteKeys(l, clip, at, from, to, mode = 'keep') {
+  const conv = (v) => (mode === 'scale' && from ? to.min + ((v - from.min) / (from.max - from.min || 1)) * (to.max - to.min) : mode === 'clamp' ? clamp(v, to.min, to.max) : v);
+  const end = at + (clip.length ? clip[clip.length - 1][0] : 0), rest = l.filter(([t]) => t < at - 1e-6 || t > end + 1e-6);
+  l.splice(0, l.length, ...[...rest, ...clip.map(([t, v]) => [+(at + t).toFixed(4), +conv(v).toFixed(4)])].sort((a, b) => a[0] - b[0]));
+}
+export function moveKeys(l, t0, t1, dt, dur) { for (const k of l) if (k[0] >= t0 - 1e-6 && k[0] <= t1 + 1e-6) k[0] = +clamp(k[0] + dt, 0, dur).toFixed(4); l.sort((a, b) => a[0] - b[0]); }
+// Remove keyframes que estão na reta dos vizinhos (Ramer–Douglas–Peucker).
+export function simplify(l, tol = 0.01) {
+  if (l.length < 3) return l.slice(); const keep = new Uint8Array(l.length); keep[0] = keep[l.length - 1] = 1;
+  const rec = (a, b) => { let bi = -1, bd = tol; for (let i = a + 1; i < b; i++) { const t = (l[i][0] - l[a][0]) / (l[b][0] - l[a][0] || 1), v = l[a][1] + (l[b][1] - l[a][1]) * t, d = Math.abs(l[i][1] - v); if (d > bd) { bd = d; bi = i; } } if (bi >= 0) { keep[bi] = 1; rec(a, bi); rec(bi, b); } };
+  rec(0, l.length - 1); return l.filter((_, i) => keep[i]);
+}
+// Motion Mirroring: troca esquerda/direita e inverte os ângulos horizontais.
+const NEG = new Set(['ParamAngleX', 'ParamAngleZ', 'ParamBodyAngleX', 'ParamBodyAngleZ', 'ParamEyeBallX']);
+export function mirrorMotion(m, mo) {
+  const out = {}, swap = (id) => { for (const [a, b] of [['L', 'R'], ['R', 'L']]) { const re = new RegExp(`(Param\\w*?)${a}(?=[A-Z]|$)`); if (re.test(id)) { const o = id.replace(re, `$1${b}`); if (m.params.some((p) => p.id === o)) return o; } } return id; };
+  for (const [id, l] of Object.entries(mo.tracks)) { const p = m.params.find((q) => q.id === id), to = swap(id); out[to] = l.map(([t, v]) => [t, NEG.has(id) && p ? p.def - (v - p.def) : v]); }
+  return out;
+}

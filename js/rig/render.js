@@ -3,8 +3,8 @@
 
 const VS = `attribute vec2 p; attribute vec2 uv; uniform mat3 M; varying vec2 v;
 void main() { vec3 q = M * vec3(p, 1.0); gl_Position = vec4(q.xy, 0.0, 1.0); v = uv; }`;
-const FS = `precision mediump float; varying vec2 v; uniform sampler2D T; uniform float op; uniform float cut; uniform vec3 tint;
-void main() { vec4 c = texture2D(T, v); if (cut > 0.0 && c.a < cut) discard; gl_FragColor = vec4(c.rgb * tint, c.a) * op; }`;
+const FS = `precision mediump float; varying vec2 v; uniform sampler2D T; uniform float op; uniform float cut; uniform vec3 tint; uniform vec3 scr;
+void main() { vec4 c = texture2D(T, v); if (cut > 0.0 && c.a < cut) discard; vec3 m = c.rgb * tint; gl_FragColor = vec4(m + scr * c.a - m * scr, c.a) * op; }`;
 
 export class RigRenderer {
   constructor(canvas) {
@@ -16,7 +16,7 @@ export class RigRenderer {
     const pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr);
     if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
     this.pr = pr; gl.useProgram(pr);
-    this.loc = { p: gl.getAttribLocation(pr, 'p'), uv: gl.getAttribLocation(pr, 'uv'), M: gl.getUniformLocation(pr, 'M'), op: gl.getUniformLocation(pr, 'op'), cut: gl.getUniformLocation(pr, 'cut'), tint: gl.getUniformLocation(pr, 'tint') };
+    this.loc = { p: gl.getAttribLocation(pr, 'p'), uv: gl.getAttribLocation(pr, 'uv'), M: gl.getUniformLocation(pr, 'M'), op: gl.getUniformLocation(pr, 'op'), cut: gl.getUniformLocation(pr, 'cut'), tint: gl.getUniformLocation(pr, 'tint'), scr: gl.getUniformLocation(pr, 'scr') };
     gl.enableVertexAttribArray(this.loc.p); gl.enableVertexAttribArray(this.loc.uv);
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     this.lost = false;
@@ -62,10 +62,10 @@ export class RigRenderer {
       if (masks.length) {
         gl.enable(gl.STENCIL_TEST); gl.clear(gl.STENCIL_BUFFER_BIT); gl.colorMask(false, false, false, false);
         gl.stencilFunc(gl.ALWAYS, 1, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.REPLACE); gl.uniform1f(this.loc.cut, 0.5);
-        for (const mk of masks) this.mesh(mk, 1);
+        gl.uniform3f(this.loc.tint, 1, 1, 1); gl.uniform3f(this.loc.scr, 0, 0, 0); for (const mk of masks) this.mesh(mk, 1);
         gl.colorMask(true, true, true, true); gl.stencilFunc(mesh.maskInvert ? gl.NOTEQUAL : gl.EQUAL, 1, 0xff); gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
       }
-      gl.uniform1f(this.loc.cut, 0);
+      gl.uniform1f(this.loc.cut, 0); const mu = it.mul || [1, 1, 1], sc = it.scr || [0, 0, 0]; gl.uniform3f(this.loc.tint, mu[0], mu[1], mu[2]); gl.uniform3f(this.loc.scr, sc[0], sc[1], sc[2]);
       if (mesh.blend === 'add') gl.blendFunc(gl.ONE, gl.ONE); else if (mesh.blend === 'multiply') gl.blendFunc(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA); else gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       this.mesh(it, op);
       if (masks.length) gl.disable(gl.STENCIL_TEST);

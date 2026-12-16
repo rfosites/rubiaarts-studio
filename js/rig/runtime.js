@@ -56,7 +56,7 @@ export class RigRuntime {
     if (pose) {
       const k = 1 - Math.exp(-dt * (4 + (1 - (m.tracking.smooth ?? 0.5)) * 40));
       for (const t of m.tracking.map) {
-        if (t.on === false) continue; const p = params.get(t.param), src = SOURCES[t.src]; if (!p || !src) continue;
+        if (t.on === false) continue; const p = params.get(t.param), src = SOURCES[t.src]; if (!p || !src || p.prio === 'manual') continue;
         const r = (src[1](pose) - t.in[0]) / (t.in[1] - t.in[0] || 1), x = clamp(t.out[0] + (t.out[1] - t.out[0]) * clamp(r, 0, 1), p.min, p.max);
         const key = t.src + '>' + t.param, s = this.smoothed[key] ?? x; this.smoothed[key] = s + (x - s) * k;
         v[t.param] = this.smoothed[key];
@@ -65,7 +65,8 @@ export class RigRuntime {
     // voz
     if (inp.voice) this.lipsync(v, inp.voice, dt);
     // expressões e física
-    this.expr.update(m, dt); this.expr.apply(m, params, v);
+    const keep = {}; for (const p of m.params) if (p.prio === 'tracking' && pose) keep[p.id] = v[p.id]; else if (p.prio === 'manual' && inp.base && p.id in inp.base) keep[p.id] = inp.base[p.id];
+    this.expr.update(m, dt); this.expr.apply(m, params, v); Object.assign(v, keep); // prioridades por parâmetro
     if (inp.physics !== false) this.phys.step(m, params, v, dt);
     this.values = v; return this.ev.run(v);
   }

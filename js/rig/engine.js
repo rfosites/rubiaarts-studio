@@ -97,18 +97,41 @@ function seg(at, v) { // índice e fração entre as chaves vizinhas
 }
 export function sampleKey(o, k, v) { const [i, t] = seg(k.at, v); return t ? lerpForm(k.forms[i], k.forms[i + 1], t) : structuredClone(k.forms[i]); }
 
+// ---------- interpolação: linear, suave, bézier (curva própria) e degrau ----------
+export const INTERP = { linear: 'Linear', smooth: 'Suave', bezier: 'Bézier (curva própria)', step: 'Degrau (sem meio-termo)' };
+export function bezierY(c, x) { // curva cúbica de (0,0) a (1,1) com alças c = [x1, y1, x2, y2]
+  const [x1, y1, x2, y2] = c, B = (a, b, t) => 3 * a * t * (1 - t) ** 2 + 3 * b * t * t * (1 - t) + t ** 3; let lo = 0, hi = 1, t = x;
+  for (let i = 0; i < 24; i++) { t = (lo + hi) / 2; if (B(x1, x2, t) < x) lo = t; else hi = t; } return B(y1, y2, t);
+}
+export function ease(p, t) {
+  if (!p || !t || t === 1) return t; const m = p.interp;
+  return m === 'smooth' ? t * t * (3 - 2 * t) : m === 'step' ? 0 : m === 'bezier' ? bezierY(p.curve || [0.42, 0, 0.58, 1], t) : t;
+}
+// Parâmetro cíclico (Repeat): o valor dá a volta entre mínimo e máximo.
+export function wrapValue(p, v) { if (!p?.repeat) return v; const r = p.max - p.min; return r > 0 ? p.min + ((((v - p.min) % r) + r) % r) : v; }
+const COLS = ['mc', 'sc']; // cores Multiply e Screen (diferenças por canal), opcionais em cada forma
+function addForm(acc, a, b, t, w) {
+  if (acc.d) {
+    const ad = a.d, bd = b?.d, d = acc.d;
+    if (b) for (let j = 0; j < d.length; j++) d[j] += (ad[j] + (bd[j] - ad[j]) * t) * w; else for (let j = 0; j < d.length; j++) d[j] += ad[j] * w;
+    acc.op += (b ? a.op + (b.op - a.op) * t : a.op) * w; acc.z += (b ? a.z + (b.z - a.z) * t : a.z) * w;
+    for (const c of COLS) if (a[c] || b?.[c]) { const A = a[c] || [0, 0, 0], Bc = b?.[c] || [0, 0, 0]; acc[c] ||= [0, 0, 0]; for (let j = 0; j < 3; j++) acc[c][j] += (b ? A[j] + (Bc[j] - A[j]) * t : A[j]) * w; }
+  } else for (const c of ['a', 'x', 'y', 's']) acc[c] += (b ? a[c] + (b[c] - a[c]) * t : a[c]) * w;
+}
 // Soma as diferenças de todos os parâmetros num acumulador.
-function accumulate(o, values, acc) {
+// params (opcional): Map id -> parâmetro, para interpolação, Repeat e peso (blend shape).
+function accumulate(o, values, acc, params) {
   for (const pid in o.keys) {
-    const k = o.keys[pid], v = values[pid]; if (v === undefined) continue;
-    const [i, t] = seg(k.at, v), a = k.forms[i], b = t ? k.forms[i + 1] : null;
-    if (acc.d) {
-      const ad = a.d, bd = b?.d, d = acc.d;
-      if (b) for (let j = 0; j < d.length; j++) d[j] += ad[j] + (bd[j] - ad[j]) * t; else for (let j = 0; j < d.length; j++) d[j] += ad[j];
-      acc.op += b ? a.op + (b.op - a.op) * t : a.op; acc.z += b ? a.z + (b.z - a.z) * t : a.z;
-    } else {
-      for (const c of ['a', 'x', 'y', 's']) acc[c] += b ? a[c] + (b[c] - a[c]) * t : a[c];
-    }
+    const k = o.keys[pid], p = params?.get(pid); let v = values[pid]; if (v === undefined) continue; v = wrapValue(p, v);
+    const [i, t0] = seg(k.at, v), t = ease(p, t0), a = k.forms[i], b = t0 ? k.forms[i + 1] : null;
+    addForm(acc, a, b, t, p?.weight ?? 1);
+  }
+  // combinações de dois parâmetros (quatro cantos e pontos intermediários): correção somada por cima
+  for (const cid in o.combo || {}) {
+    const c = o.combo[cid], pa = params?.get(c.a), pb = params?.get(c.b), va = values[c.a], vb = values[c.b]; if (va === undefined || vb === undefined) continue;
+    const [i, ta0] = seg(c.ax, wrapValue(pa, va)), [j, tb0] = seg(c.bx, wrapValue(pb, vb)), ta = ease(pa, ta0), tb = ease(pb, tb0), n = c.ax.length, F = (x, y) => c.forms[y * n + x];
+    const w00 = (1 - ta) * (1 - tb), w10 = ta * (1 - tb), w01 = (1 - ta) * tb, w11 = ta * tb;
+    addForm(acc, F(i, j), null, 0, w00); if (ta0) addForm(acc, F(i + 1, j), null, 0, w10); if (tb0) addForm(acc, F(i, j + 1), null, 0, w01); if (ta0 && tb0) addForm(acc, F(i + 1, j + 1), null, 0, w11);
   }
   return acc;
 }
@@ -128,21 +151,23 @@ export class Evaluator {
   run(values) {
     const m = this.model, st = new Map(); this.values = values; this.state = st;
     for (const d of m.deformers) {
-      if (d.type === 'warp') { const acc = accumulate(d, values, { d: new Array(formSize(d)).fill(0), op: 0, z: 0 }), r = warpRest(d); for (let i = 0; i < r.length; i++) r[i] += acc.d[i]; st.set(d.id, { pts: r }); }
-      else { const acc = accumulate(d, values, { a: 0, x: 0, y: 0, s: 0 }); st.set(d.id, { a: acc.a, x: d.x + acc.x, y: d.y + acc.y, s: 1 + acc.s }); }
+      if (d.type === 'warp') { const acc = accumulate(d, values, { d: new Array(formSize(d)).fill(0), op: 0, z: 0 }, this.paramById), r = warpRest(d); for (let i = 0; i < r.length; i++) r[i] += acc.d[i]; st.set(d.id, { pts: r }); }
+      else { const acc = accumulate(d, values, { a: 0, x: 0, y: 0, s: 0 }, this.paramById); st.set(d.id, { a: acc.a, x: d.x + acc.x, y: d.y + acc.y, s: 1 + acc.s }); }
     }
     for (const ik of m.ik || []) solveIK(this, ik, values);
     // malhas
     const out = [];
     for (const mesh of m.meshes) {
-      const acc = accumulate(mesh, values, { d: new Array(mesh.verts.length).fill(0), op: 0, z: 0 });
+      const acc = accumulate(mesh, values, { d: new Array(mesh.verts.length).fill(0), op: 0, z: 0 }, this.paramById);
       const p = new Float64Array(mesh.verts.length); for (let i = 0; i < p.length; i++) p[i] = mesh.verts[i] + acc.d[i];
       const local = mesh.parent ? Float64Array.from(p) : p; // antes dos deformadores: o editor converte arrastos com isso
       if (mesh.parent) this.toModel(mesh.parent, p);
       let op = clamp(mesh.opacity + acc.op, 0, 1), vis = mesh.visible, part = this.partById.get(mesh.part);
       while (part) { op *= part.opacity; vis = vis && part.visible; part = this.partById.get(part.parent); }
-      out.push({ mesh, pts: p, local, op: vis ? op : 0, z: mesh.z + acc.z });
+      const col = (base, dc, lo) => (base || dc ? [0, 1, 2].map((j) => clamp((base?.[j] ?? lo) + (dc?.[j] ?? 0), 0, 1)) : null);
+      out.push({ mesh, pts: p, local, op: vis ? op : 0, z: mesh.z + acc.z, mul: col(mesh.mul, acc.mc, 1), scr: col(mesh.scr, acc.sc, 0) });
     }
+    glue(m, out);
     out.sort((a, b) => a.z - b.z); this.drawList = out; return out;
   }
   // Leva pontos do espaço de repouso do deformador `id` até o espaço do modelo (no lugar).
@@ -182,6 +207,22 @@ export function applyDeformer(d, s, p) {
     const x0 = g[a] + (g[b] - g[a]) * fu, y0 = g[a + 1] + (g[b + 1] - g[a + 1]) * fu, x1 = g[c] + (g[e] - g[c]) * fu, y1 = g[c + 1] + (g[e + 1] - g[c + 1]) * fu;
     p[k] = x0 + (x1 - x0) * fv; p[k + 1] = y0 + (y1 - y0) * fv;
   }
+}
+
+// ---------- Glue: prende vértices de duas malhas (no espaço final), como o Glue do Cubism ----------
+// m.glue = [{ id, a, b, pairs: [[ia, ib], ...], w: 0..1 (0 = a segue b, 1 = b segue a, 0.5 = meio a meio) }]
+function glue(m, out) {
+  if (!m.glue?.length) return; const by = new Map(out.map((x) => [x.mesh.id, x]));
+  for (const g of m.glue) {
+    const A = by.get(g.a), B = by.get(g.b); if (!A || !B) continue; const w = g.w ?? 0.5;
+    for (const [ia, ib] of g.pairs) { for (const c of [0, 1]) { const va = A.pts[ia * 2 + c], vb = B.pts[ib * 2 + c]; if (va === undefined || vb === undefined) continue; const mid = vb + (va - vb) * w; A.pts[ia * 2 + c] = mid; B.pts[ib * 2 + c] = mid; } }
+  }
+}
+// Acha os pares de vértices próximos (em repouso) entre duas malhas.
+export function gluePairs(m, a, b, dist = 6) {
+  const ev = new Evaluator(m), l = ev.run(ev.defaults()), A = l.find((x) => x.mesh.id === a.id), B = l.find((x) => x.mesh.id === b.id), pairs = []; if (!A || !B) return pairs;
+  for (let i = 0; i < A.pts.length / 2; i++) { let best = -1, bd = dist * dist; for (let j = 0; j < B.pts.length / 2; j++) { const d = (A.pts[i * 2] - B.pts[j * 2]) ** 2 + (A.pts[i * 2 + 1] - B.pts[j * 2 + 1]) ** 2; if (d < bd) { bd = d; best = j; } } if (best >= 0) pairs.push([i, best]); }
+  return pairs;
 }
 
 // ---------- IK de dois ossos ----------
@@ -237,7 +278,8 @@ export function inverseTo(ev, id, pts) {
 // Remove referências a um parâmetro apagado.
 export function dropParam(m, pid) {
   m.params = m.params.filter((p) => p.id !== pid);
-  for (const o of [...m.meshes, ...m.deformers]) delete o.keys[pid];
+  for (const o of [...m.meshes, ...m.deformers]) { delete o.keys[pid]; for (const c in o.combo || {}) if (o.combo[c].a === pid || o.combo[c].b === pid) delete o.combo[c]; }
+  for (const p of m.params) if (p.link && !m.params.some((q) => q !== p && q.link === p.link)) delete p.link;
   for (const e of m.expressions) e.set = e.set.filter((s) => s.param !== pid);
   m.tracking.map = m.tracking.map.filter((t) => t.param !== pid);
   for (const ph of m.physics) { ph.inputs = ph.inputs.filter((i) => i.param !== pid); ph.outputs = ph.outputs.filter((o) => o.param !== pid); }
@@ -245,7 +287,7 @@ export function dropParam(m, pid) {
 }
 // Ajusta as formas guardadas quando a malha ganha ou perde vértices.
 export function remapMeshForms(mesh, map) { // map[iNovo] = { i: índice antigo } ou { tri: [i,j,k], w: [a,b,c] }
-  for (const pid in mesh.keys) for (const f of mesh.keys[pid].forms) {
+  for (const f of [...Object.values(mesh.keys).flatMap((k) => k.forms), ...Object.values(mesh.combo || {}).flatMap((c) => c.forms)]) {
     const old = f.d, d = [];
     for (const m of map) {
       if (m.i !== undefined) d.push(old[m.i * 2], old[m.i * 2 + 1]);

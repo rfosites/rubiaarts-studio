@@ -15,11 +15,14 @@ import * as S from './store.js';
 import * as K from './keywords.js';
 import { rigObject, MOTIONS } from './objrig.js';
 import { perf } from '../perf.js';
+import * as A from './advanced.js';
+import { INTERP, gluePairs } from './engine.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
 let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
 let view = { x: 0, y: 0, k: 1 }, mode = 'model', tool = 'sel', sel = [], vsel = new Set(), active = null, editExp = null, curExp = null;
 let undoL = [], redoL = [], autoKey = true, wireAll = false, solo = false, multi = false, meshSub = 'add', bg = 'grid', needThumb = false;
+let symEdit = false, formClip = null, kfClip = null;
 const brush = { r: 50, s: 0.7 }, openGroups = new Set(['cabeça', 'olhos', 'boca']);
 const STD = new Set(STD_PARAMS.map((p) => p[0]));
 
@@ -224,11 +227,13 @@ function choose(id, add) { if (add) sel = sel.includes(id) ? sel.filter((x) => x
 // Onde vai a mudança: chave do parâmetro ativo (cria se faltar) ou a forma de repouso.
 function target(o) {
   const p = activeP();
+  if (p && !editExp) { const c = A.comboTarget(o, shown, p.id); if (c && Math.abs(shown[c.combo.a] - P(c.combo.a).def) > 1e-6 && Math.abs(shown[c.combo.b] - P(c.combo.b).def) > 1e-6) return { form: c.form, p, combo: c.combo }; }
   if (p && Math.abs((shown[p.id] ?? p.def) - p.def) > 1e-6) {
     const v = values[p.id] ?? (editExp ? 1 : p.def); let i = keyIndex(o, p, v);
     if (i < 0) { if (!autoKey) return null; addKey(o, p, v); i = keyIndex(o, p, v); }
     return { form: o.keys[p.id].forms[i], p };
   }
+  if (M.lockRest) return { locked: true };
   return { rest: true };
 }
 // Move pontos (índice -> peso) por dx, dy no espaço do modelo.
@@ -250,18 +255,19 @@ function apply(o, tgt, w, dx, dy) {
   }
 }
 function startMove(o, w, m0) {
-  snap(); const tgt = target(o); if (!tgt) { undoL.pop(); toast('Toque em ◆ para criar uma chave neste valor, ou ligue a chave automática.'); return null; }
+  snap(); const tgt = target(o); if (!tgt || tgt.locked) { undoL.pop(); toast(tgt ? 'A forma padrão está travada (🔒 Padrão). Escolha um parâmetro ou destrave.' : 'Toque em ◆ para criar uma chave neste valor, ou ligue a chave automática.'); return null; }
+  const mm = symEdit && o.type !== 'rot' ? A.mirrorMap(o) : null, w2 = mm && new Map([...w].map(([i, k]) => [mm[i], k]).filter(([i]) => !w.has(i)));
   if (tgt.rest && o.type === 'warp') hint('Na forma de repouso, a grade inteira se move. Para dobrar a grade, escolha um parâmetro.', 2500);
-  let lastM = m0; return { move: (_, p) => { const m = toM(p); apply(o, tgt, w, m[0] - lastM[0], m[1] - lastM[1]); lastM = m; }, end: () => { changed(); syncKeys(); } };
+  let lastM = m0; return { move: (_, p) => { const m = toM(p); apply(o, tgt, w, m[0] - lastM[0], m[1] - lastM[1]); if (w2?.size && !(tgt.rest && o.type === 'warp')) apply(o, tgt, w2, -(m[0] - lastM[0]), m[1] - lastM[1]); lastM = m; }, end: () => { changed(); syncKeys(); } };
 }
 function startBrush(e, m0) {
   const objs = sel.map(obj).filter((o) => o && o.type !== 'rot'); if (!objs.length) return;
-  snap(); const tg = objs.map((o) => [o, target(o)]).filter(([o, t]) => t && !(t.rest && o.type === 'warp'));
+  snap(); const tg = objs.map((o) => [o, target(o)]).filter(([o, t]) => t && !t.locked && !(t.rest && o.type === 'warp'));
   if (!tg.length) { undoL.pop(); return toast('Toque em ◆ para criar uma chave neste valor.'); }
   let lastM = m0;
   return (drag = { move: (ev2, p) => {
     const m = toM(p), dx = m[0] - lastM[0], dy = m[1] - lastM[1], r = brush.r / view.k, pr = ev2.pointerType === 'pen' ? clamp(ev2.pressure * 1.6, 0.15, 1) : 1; lastM = m;
-    for (const [o, t] of tg) { const h = handlesOf(o); if (!h) continue; const w = new Map(); for (let i = 0; i < h.length; i += 2) { const d = Math.hypot(h[i] - m[0], h[i + 1] - m[1]) / r; if (d < 1) w.set(i / 2, (1 - d * d) ** 2 * brush.s * pr); } if (w.size) apply(o, t, w, dx, dy); }
+    for (const [o, t] of tg) { const h = handlesOf(o); if (!h) continue; const w = new Map(); for (let i = 0; i < h.length; i += 2) { const d = Math.hypot(h[i] - m[0], h[i + 1] - m[1]) / r; if (d < 1) w.set(i / 2, (1 - d * d) ** 2 * brush.s * pr); } if (w.size) { apply(o, t, w, dx, dy); if (symEdit) { const mm = A.mirrorMap(o), w2 = new Map([...w].map(([i, k]) => [mm[i], k]).filter(([i]) => !w.has(i))); if (w2.size) apply(o, t, w2, -dx, dy); } } }
   }, end: () => { changed(); syncKeys(); } });
 }
 
@@ -378,12 +384,14 @@ function opts() {
   toolOpts(o);
   if (editExp) { o.classList.add('banner'); o.prepend(el('b', {}, `${editExp.icon} ${editExp.name}`), el('button', { className: 'primary', onclick: () => { const e = editExp; editExp = null; active = null; values[e.param] = 0; curExp = e; setMode('expr'); } }, icon('check'), 'Concluir')); hint('O que você deformar agora vale só para esta expressão.'); }
 }
+const symB = () => el('button', { pressed: symEdit, label: 'Edição espelhada: o lado oposto da peça acompanha', onclick: () => { symEdit = !symEdit; opts(); } }, '⇋ Espelhar');
+const lockB = () => el('button', { pressed: !!M.lockRest, label: 'Travar a forma padrão (repouso)', onclick: () => { snap(); M.lockRest = !M.lockRest; opts(); changed(); } }, M.lockRest ? '🔒 Padrão' : '🔓 Padrão');
 function toolOpts(o) {
   const ak = el('button', { pressed: autoKey, onclick: () => { autoKey = !autoKey; opts(); } }, icon('key'), 'Chave automática'), ms = el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); } }, 'Várias');
   const p = activeP(), where = p && Math.abs((values[p.id] ?? p.def) - p.def) > 1e-6 ? `Editando: ${p.name} = ${num(values[p.id])}` : 'Editando a forma de repouso';
-  if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), ak);
+  if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), symB(), lockB(), ak);
   else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover ponto'], ['del', 'Tirar ponto']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'));
-  else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), ak);
+  else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), symB(), lockB(), ak);
   else if (tool === 'xf') o.replaceChildren(ms, el('button', { onclick: () => xfTurn(-10) }, '↺ 10°'), el('button', { onclick: () => xfTurn(10) }, '↻ 10°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Arraste para mover'));
   else if (tool === 'rot') o.replaceChildren(el('span', { css: 'font-size:13.5px;font-weight:700' }, 'Toque onde fica o pivô (a junta) das peças escolhidas.'));
   else o.replaceChildren(ms, el('button', { onclick: () => { sel = M.meshes.map((x) => x.id); ui(); } }, 'Todas as peças'), el('button', { onclick: () => { sel = []; ui(); } }, 'Nenhuma'));
@@ -413,6 +421,7 @@ function modelPanel() {
   const o = prim(), out = [];
   if (!M.deformers.length) out.push(el('div', { className: 'box', css: 'margin:0 0 12px;background:#fff8dc' }, el('b', {}, 'Comece pelo rig automático'), el('p', { css: 'font-size:13.5px;margin:4px 0 8px' }, 'Ele monta cabeça, olhos, boca, sobrancelhas, corpo e cabelo com física, pelos nomes das camadas. Depois você ajusta cada forma.'), el('button', { className: 'primary', onclick: runAuto }, icon('wand'), 'Rig automático')));
   if (o) out.push(props(o));
+  const ap = activeP(); if (ap && !editExp) out.push(keyBlock(ap));
   out.push(paramsBlock());
   return out;
 }
@@ -432,7 +441,9 @@ function props(o) {
       field('Mistura', select([['normal', 'Normal'], ['multiply', 'Multiplicar'], ['add', 'Somar luz']], o.blend || 'normal', (v) => { snap(); o.blend = v; changed(); })),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Ordem'), el('button', { label: 'Para frente', onclick: () => zMove(o, 1) }, icon('up')), el('button', { label: 'Para trás', onclick: () => zMove(o, -1) }, icon('down')), el('span', { className: 'soft', css: 'font-size:12px' }, 'z ' + Math.round(o.z))),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => pickMask(o) }, 'Recorte: ' + (masks.length ? masks.join(', ').slice(0, 26) : 'nenhum')), masks.length ? el('button', { pressed: !!o.maskInvert, onclick: () => { snap(); o.maskInvert = !o.maskInvert; right(); changed(); } }, 'Inverter') : null),
-      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Malha'), el('button', { onclick: () => remeshSel(0.65) }, 'Mais pontos'), el('button', { onclick: () => remeshSel(1.5) }, 'Menos pontos')));
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Malha'), el('button', { onclick: () => remeshSel(0.65) }, 'Mais pontos'), el('button', { onclick: () => remeshSel(1.5) }, 'Menos pontos')),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Cores'), colorIn('Multiply', o.mul || [1, 1, 1], (c) => { o.mul = c; }), colorIn('Screen', o.scr || [0, 0, 0], (c) => { o.scr = c; }), el('button', { onclick: () => { snap(); delete o.mul; delete o.scr; right(); changed(); } }, 'Limpar')),
+      glueBlock(o));
   } else if (o.type === 'warp') {
     const has = Object.keys(o.keys).length;
     box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Grade'), ...[2, 3, 4, 5].map((n) => el('button', { pressed: o.cols === n, disabled: !!has, onclick: () => { snap(); o.cols = o.rows = n; rebuild(); right(); changed(); } }, `${n}x${n}`))), has ? el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px' }, 'A grade só muda antes de criar chaves.') : null);
@@ -458,21 +469,22 @@ async function remeshSel(k) {
 // parâmetros
 function paramsBlock() {
   const o = prim(), groups = new Map(); for (const p of M.params) { if (p.exp && !(editExp && p.id === editExp.param)) continue; const g = p.group || 'meus'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(p); }
-  return [el('h3', {}, 'Parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { for (const p of M.params) values[p.id] = p.def; active = null; right(); opts(); } }, 'Zerar'), el('button', { onclick: keywordsDialog }, 'Palavras'), el('button', { onclick: () => newParamDialog() }, icon('plus'), 'Novo'))),
+  return [el('h3', {}, 'Parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { for (const p of M.params) values[p.id] = p.def; active = null; right(); opts(); } }, 'Zerar'), el('button', { onclick: keywordsDialog }, 'Palavras'), el('button', { onclick: batchDialog }, 'Lote'), el('button', { onclick: validateDialog }, 'Validar'), el('button', { onclick: () => newParamDialog() }, icon('plus'), 'Novo'))),
     !o && el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, 'Escolha uma peça para ver e criar as chaves dela.'),
+    el('input', { type: 'search', placeholder: 'Buscar parâmetro (nome ou ID)', css: 'width:100%;margin-bottom:6px', oninput: (e) => { const q = e.target.value.toLowerCase().trim(); for (const r of $('#right').querySelectorAll('.prm')) { const p = P(r.dataset.pid); r.hidden = !!q && !(p.name.toLowerCase().includes(q) || p.id.toLowerCase().includes(q)); } for (const d of $('#right').querySelectorAll('details.pg')) { const any = [...d.querySelectorAll('.prm')].some((r) => !r.hidden); d.hidden = !any; if (q) d.open = any; } } }),
     ...[...groups].map(([g, l]) => { const d = el('details', { className: 'pg', open: openGroups.has(g) || l.some((p) => p.id === active), ontoggle: () => (d.open ? openGroups.add(g) : openGroups.delete(g)) }, el('summary', {}, g), ...l.map((p) => paramRow(p, o))); return d; })];
 }
 function paramRow(p, o) {
   const keyed = (v) => sel.map(obj).some((x) => x && keyIndex(x, p, v) >= 0), v0 = values[p.id] ?? p.def, ats = o?.keys?.[p.id]?.at || [];
   const out = el('output', {}, num(v0)), kb = el('button', { label: 'Chave neste valor', className: keyed(v0) && Math.abs(v0 - p.def) > 1e-6 ? 'has' : '', onclick: (e) => { e.stopPropagation(); toggleKey(p); } }, '◆');
   const step = (p.max - p.min) / 300, rng = el('input', { type: 'range', min: p.min, max: p.max, step, value: v0, oninput: () => {
-    let v = +rng.value; for (const a of [...ats, p.def, p.min, p.max]) if (Math.abs(v - a) < (p.max - p.min) * 0.025) v = a; values[p.id] = v; out.textContent = num(v); kb.className = keyed(v) && Math.abs(v - p.def) > 1e-6 ? 'has' : '';
+    let v = +rng.value; for (const a of [...ats, p.def, p.min, p.max]) if (Math.abs(v - a) < (p.max - p.min) * 0.025) v = a; A.moveLinked(M, values, p, v); out.textContent = num(v); if (p.link) for (const q of A.linked(M, p)) if (q !== p) { const r2 = $('#right').querySelector(`.prm[data-pid="${q.id}"]`); if (r2) { r2.querySelector('input[type=range]').value = values[q.id]; r2.querySelector('output').textContent = num(values[q.id]); } } kb.className = keyed(v) && Math.abs(v - p.def) > 1e-6 ? 'has' : '';
     if (active !== p.id) { active = p.id; row.parentElement?.querySelectorAll('.prm.on').forEach((x) => x.classList.remove('on')); row.classList.add('on'); } opts();
   } });
   const row = el('div', { className: 'prm' + (active === p.id ? ' on' : '') },
-    el('div', { className: 'top', onclick: () => { active = active === p.id ? null : p.id; right(); opts(); } }, el('span', { title: p.id }, p.name), out, kb, !STD.has(p.id) && !p.exp ? el('button', { label: 'Editar parâmetro', onclick: (e) => { e.stopPropagation(); editParam(p); } }, '✎') : null),
+    el('div', { className: 'top', onclick: () => { active = active === p.id ? null : p.id; right(); opts(); } }, el('span', { title: p.id }, (p.link ? '🔗 ' : '') + (p.repeat ? '↻ ' : '') + p.name), out, kb, !p.exp ? el('button', { label: 'Editar parâmetro', onclick: (e) => { e.stopPropagation(); editParam(p); } }, '✎') : null),
     el('div', { className: 'rail' }, ats.map((a) => el('i', { css: `left:${((a - p.min) / (p.max - p.min)) * 100}%` }))), rng);
-  return row;
+  row.dataset.pid = p.id; return row;
 }
 function toggleKey(p) {
   const objs = sel.map(obj).filter(Boolean), v = values[p.id] ?? p.def; if (!objs.length) return toast('Escolha uma peça primeiro.');
@@ -539,14 +551,21 @@ async function editParam(p) {
   const r = await ask(p ? 'Parâmetro' : 'Novo parâmetro', (c) => {
     const f = (k, l, t = 'text') => field(l, el('input', { type: t, value: d[k], step: 'any', oninput: (e) => { d[k] = t === 'number' ? +e.target.value : e.target.value; } }));
     return [f('name', 'Nome'), !p && f('id', 'ID (para exportar, sem espaços)'), el('div', { css: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' }, f('min', 'Mínimo', 'number'), f('def', 'Padrão', 'number'), f('max', 'Máximo', 'number')), f('group', 'Grupo'),
-      el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c('ok') }, 'Salvar'), p && el('button', { className: 'danger', onclick: () => c('del') }, 'Apagar'), el('button', { onclick: () => c() }, 'Cancelar'))];
+      field('Interpolação entre as chaves', select(Object.entries(INTERP), d.interp || 'linear', (v) => { d.interp = v; })),
+      field('Curva Bézier (x1 y1 x2 y2, de 0 a 1)', el('input', { type: 'text', value: (d.curve || [0.42, 0, 0.58, 1]).join(' '), oninput: (e) => { const n = e.target.value.split(/[\s,;]+/).map(Number); if (n.length === 4 && n.every((x) => isFinite(x))) d.curve = n.map((x, i) => (i % 2 ? x : clamp(x, 0, 1))); } })),
+      el('div', { css: 'display:grid;grid-template-columns:1fr 1fr;gap:8px' }, field('Peso (blend shape)', el('input', { type: 'number', step: 0.05, value: d.weight ?? 1, oninput: (e) => { d.weight = +e.target.value; } })),
+        field('Prioridade no VTuber', select([['auto', 'Normal'], ['tracking', 'Câmera vence'], ['manual', 'Manual vence']], d.prio || 'auto', (v) => { d.prio = v; }))),
+      el('label', { className: 'row', css: 'margin-top:8px' }, el('input', { type: 'checkbox', checked: !!d.repeat, onchange: (e) => { d.repeat = e.target.checked; } }), 'Repetir (cíclico: depois do máximo volta ao mínimo)'),
+      el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c('ok') }, 'Salvar'), p && el('button', { onclick: () => c('dup') }, 'Duplicar'), p && !STD.has(p.id) && el('button', { className: 'danger', onclick: () => c('del') }, 'Apagar'), el('button', { onclick: () => c() }, 'Cancelar'))];
   });
   if (!r) return;
+  if (r === 'dup') { let id = p.id + 'Copia', n = 2; while (P(id)) id = p.id + 'Copia' + n++; snap(); const q = A.duplicateParam(M, p, id, p.name + ' (cópia)'); values[q.id] = q.def; active = q.id; rebuild(); right(); changed(); return toast('Parâmetro duplicado com todas as chaves: ' + id); }
   if (r === 'del') { snap(); dropParam(M, p.id); delete values[p.id]; if (active === p.id) active = null; right(); return changed(); }
   if (!(d.min < d.max) || d.def < d.min || d.def > d.max) return toast('Os números precisam ficar: mínimo ≤ padrão ≤ máximo.');
   d.id = String(d.id).replace(/[^\w]/g, '');
   if (!p && (!d.id || M.params.some((x) => x.id === d.id))) return toast('Esse ID já existe ou está vazio.');
-  snap(); if (p) Object.assign(p, { name: d.name, min: d.min, max: d.max, def: d.def, group: d.group || 'meus' }); else { M.params.push(newParam(d.id, d.name, d.min, d.max, d.def, d.group || 'meus')); values[d.id] = d.def; active = d.id; openGroups.add(d.group || 'meus'); }
+  const extra = { interp: d.interp || 'linear', curve: d.curve, weight: isFinite(d.weight) ? d.weight : 1, prio: d.prio || 'auto', repeat: !!d.repeat };
+  snap(); if (p) Object.assign(p, { name: d.name, min: d.min, max: d.max, def: d.def, group: d.group || 'meus' }, extra); else { M.params.push(Object.assign(newParam(d.id, d.name, d.min, d.max, d.def, d.group || 'meus'), extra)); values[d.id] = d.def; active = d.id; openGroups.add(d.group || 'meus'); }
   rebuild(); right(); changed();
 }
 
@@ -721,7 +740,7 @@ function motionsBlock() {
   return [el('h3', {}, 'Movimentos', el('button', { className: moRec ? 'primary' : '', onclick: toggleRec }, moRec ? '■ Parar' : '● Gravar')),
     el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Grava a câmera, a voz, as expressões e a física como um movimento. Se houver um áudio aberto, ele toca e fica junto.'),
     ...M.motions.map((m) => el('div', { className: 'box', css: 'padding:8px' }, el('div', { className: 'row' }, el('input', { type: 'text', value: m.name, css: 'flex:1;min-width:120px', onchange: (e) => { m.name = e.target.value || m.name; changed(); } }), el('span', { className: 'soft', css: 'font-size:12px' }, m.dur.toFixed(1) + ' s' + (m.sound ? ' · com som' : ''))),
-      el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => (moPlay?.m === m ? stopMotion() : playMotion(m)) }, icon(moPlay?.m === m ? 'stop' : 'play'), moPlay?.m === m ? 'Parar' : 'Tocar'), el('button', { onclick: () => deliver(new Blob([JSON.stringify(motion3(m), null, 1)], { type: 'application/json' }), slug(m.name) + '.motion3.json') }, '.motion3.json'),
+      el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => (moPlay?.m === m ? stopMotion() : playMotion(m)) }, icon(moPlay?.m === m ? 'stop' : 'play'), moPlay?.m === m ? 'Parar' : 'Tocar'), el('button', { onclick: () => motionEditor(m) }, 'Timeline'), el('button', { onclick: () => deliver(new Blob([JSON.stringify(motion3(m), null, 1)], { type: 'application/json' }), slug(m.name) + '.motion3.json') }, '.motion3.json'),
         el('button', { onclick: () => motionVideo(m, { grid: '#ffffff', green: '#00ff00', blue: '#0047ff', white: '#ffffff' }[bg]) }, icon('film'), 'Vídeo'), el('button', { className: 'danger', label: 'Apagar', onclick: () => { snap(); M.motions = M.motions.filter((x) => x !== m); if (m.sound && !M.expressions.some((e) => e.sound === m.sound)) db.del('media', m.sound); right(); changed(); } }, icon('trash')))))];
 }
 
@@ -758,3 +777,132 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && M) 
 persistStorage(); offline();
 const q = new URLSearchParams(location.search).get('id');
 if (q) openModel(q); else showLib();
+
+
+// ====================== Sistema avançado de parâmetros (keyforms, vinculação, 4 cantos, Glue, timeline) ======================
+const hex = (c) => '#' + c.map((x) => Math.round(clamp(x, 0, 1) * 255).toString(16).padStart(2, '0')).join('');
+const unhex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+function colorIn(label, c, set) { return el('label', { className: 'row', css: 'gap:4px;font-size:12.5px' }, label, el('input', { type: 'color', value: hex(c), onchange: (e) => { snap(); set(unhex(e.target.value)); stamp++; changed(); } })); }
+const curV = (p) => values[p.id] ?? p.def, offDef = (p) => Math.abs(curV(p) - p.def) > 1e-6;
+const selObjs = () => sel.map(obj).filter(Boolean);
+
+// Painel do ponto (keyform) atual do parâmetro ativo.
+function keyBlock(p) {
+  const objs = selObjs(), v = curV(p), at = offDef(p), o = objs[0], box = el('div', { className: 'box', css: 'margin:0 0 12px' });
+  const ki = o && at ? keyIndex(o, p, v) : -1, kf = ki >= 0 ? o.keys[p.id].forms[ki] : null;
+  box.append(el('h3', { css: 'margin:0' }, `◆ ${p.name} = ${num(v)}`, el('span', { className: 'soft', css: 'font-size:12px' }, INTERP[p.interp || 'linear'])),
+    el('p', { className: 'soft', css: 'font-size:12px;margin:2px 0 6px' }, 'Ponto (keyform) = a forma das peças neste valor. Copiar aqui não mexe no parâmetro nem nas outras chaves.'),
+    el('div', { className: 'row' }, el('button', { disabled: !objs.length, onclick: () => { formClip = A.copyForms(objs, p, v); toast(`Forma copiada de ${objs.length} peça(s) em ${p.name} = ${num(v)}.`); right(); } }, 'Copiar forma'),
+      el('button', { disabled: !formClip || !objs.length, onclick: () => pasteDo(p, {}) }, 'Colar forma'), el('button', { disabled: !formClip || !objs.length, onclick: () => pasteSpecial(p, 1) }, 'Colar especial…'), el('button', { disabled: !formClip || !objs.length, onclick: () => pasteSpecial(p, 0.5) }, 'Misturar (Blend)…')),
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { disabled: !objs.length || !at, onclick: () => { snap(); let n = 0; for (const x of objs) n += A.mirrorKeyToOpposite(x, p, v) ? 1 : 0; afterEdit(n ? `Espelhado para ${p.name} = ${num(p.def - (v - p.def))}.` : 'Não há lado oposto neste parâmetro.'); } }, '⇋ Espelhar p/ o outro lado'),
+      el('button', { disabled: !objs.length || !at, className: 'danger', onclick: async () => { if (!(await confirmBox('Apagar este ponto?', `Tira a chave ${p.name} = ${num(v)} de ${objs.length} peça(s). As outras chaves ficam.`))) return; snap(); for (const x of objs) removeKey(x, p, v); afterEdit('Ponto apagado.'); } }, 'Apagar ponto'),
+      el('button', { className: 'danger', onclick: async () => { const l = objs.length ? objs : A.objectsWithKeys(M, p.id); if (!l.length) return toast('Nenhuma peça tem chaves neste parâmetro.'); if (!(await confirmBox('Apagar todos os pontos?', `Tira todas as chaves de ${p.name} em ${l.length} peça(s)${objs.length ? ' escolhidas' : ''}. O parâmetro continua.`))) return; snap(); for (const x of l) A.deleteAllKeys(x, p); afterEdit('Pontos apagados.'); } }, 'Apagar todos')),
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => { sel = A.objectsWithKeys(M, p.id).map((x) => x.id); if (!sel.length) toast('Nenhuma peça usa este parâmetro.'); ui(); } }, 'Selecionar peças deste parâmetro'),
+      el('button', { disabled: !objs.length, onclick: () => comboDialog(p) }, '4 cantos com…'), p.link ? el('button', { onclick: () => { snap(); A.unlink(M, p); right(); changed(); } }, 'Desvincular') : el('button', { onclick: () => linkDialog(p) }, '🔗 Vincular…')));
+  if (kf && isMesh(o)) box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:12.5px;font-weight:800' }, 'Nesta chave:'),
+    el('label', { className: 'row', css: 'gap:4px;font-size:12.5px' }, 'Opac.', el('input', { type: 'range', min: -1, max: 1, step: 0.05, value: kf.op, css: 'width:80px', onchange: (e) => { snap(); for (const x of objs) { const i = keyIndex(x, p, v); if (i >= 0 && x.keys[p.id].forms[i].d) x.keys[p.id].forms[i].op = +e.target.value; } stamp++; changed(); } })),
+    el('label', { className: 'row', css: 'gap:4px;font-size:12.5px' }, 'Ordem', el('input', { type: 'number', step: 10, value: kf.z, css: 'width:64px', onchange: (e) => { snap(); kf.z = +e.target.value; stamp++; changed(); } })),
+    colorIn('Multiply', (o.mul || [1, 1, 1]).map((b, j) => clamp(b + (kf.mc?.[j] || 0), 0, 1)), (c) => { kf.mc = c.map((x, j) => x - (o.mul || [1, 1, 1])[j]); }),
+    colorIn('Screen', (o.scr || [0, 0, 0]).map((b, j) => clamp(b + (kf.sc?.[j] || 0), 0, 1)), (c) => { kf.sc = c.map((x, j) => x - (o.scr || [0, 0, 0])[j]); })));
+  const cs = o ? A.combosOf(o, p.id) : [];
+  for (const c of cs) box.append(el('div', { className: 'row', css: 'margin-top:6px;font-size:12.5px' }, el('b', {}, `4 cantos: ${P(c.a)?.name} × ${P(c.b)?.name}`), el('span', { className: 'soft' }, `${c.ax.length}×${c.bx.length} pontos`),
+    el('button', { onclick: () => { values[c.a] = P(c.a).max; values[c.b] = P(c.b).max; right(); } }, 'Ir a um canto'), el('button', { className: 'danger', onclick: async () => { if (!(await confirmBox('Apagar a combinação?', 'Tira as correções dos 4 cantos desta peça. As chaves de cada parâmetro ficam.'))) return; snap(); delete o.combo[c.a + '|' + c.b]; afterEdit('Combinação apagada.'); } }, 'Apagar')));
+  const lk = A.linked(M, p); if (lk.length === 2) box.append(xyPad(lk[0], lk[1]));
+  return box;
+}
+function afterEdit(msg) { rebuild(); right(); left(); opts(); changed(); if (msg) toast(msg); }
+function pasteDo(p, o) {
+  const v = curV(p); if (!offDef(p)) return toast('Leve o controle até o ponto de destino (fora do valor padrão) para colar.');
+  snap(); let ok = 0, bad = 0; for (const x of selObjs()) { const src = A.clipFor(formClip, x); if (src && A.pasteForm(x, P(p.id), v, src, o)) ok++; else bad++; }
+  if (!ok) { undoL.pop(); return toast('As peças escolhidas não são compatíveis com a forma copiada (tipo ou número de pontos diferente).', 5000); }
+  afterEdit(`Forma colada em ${ok} peça(s)` + (bad ? `; ${bad} incompatível(is) ficaram como estavam.` : '.'));
+}
+async function pasteSpecial(p, blend0) {
+  const ks = [...new Set(selObjs().flatMap(A.propsOf))], ch = new Set(ks), st = { fx: false, fy: false, blend: blend0 };
+  const r = await ask(blend0 < 1 ? 'Misturar forma (Blend Form)' : 'Colar especial', (c) => [el('p', { className: 'soft', css: 'margin-top:6px' }, `De ${P(formClip.param)?.name || 'repouso'} = ${num(formClip.at ?? 0)} para ${p.name} = ${num(curV(p))}. Escolha o que entra:`),
+    ...ks.map((k) => el('label', { className: 'row' }, el('input', { type: 'checkbox', checked: true, onchange: (e) => (e.target.checked ? ch.add(k) : ch.delete(k)) }), A.FORM_PROPS[k])),
+    el('label', { className: 'row' }, el('input', { type: 'checkbox', onchange: (e) => { st.fx = e.target.checked; } }), 'Espelhar na horizontal'), el('label', { className: 'row' }, el('input', { type: 'checkbox', onchange: (e) => { st.fy = e.target.checked; } }), 'Espelhar na vertical'),
+    slider('Quanto da forma copiada', st.blend, 0, 1, 0.05, (v) => { st.blend = v; }, (x) => Math.round(x * 100) + '%'),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Colar'), el('button', { onclick: () => c() }, 'Cancelar'))]);
+  if (r) pasteDo(p, { props: [...ch], ...st });
+}
+async function comboDialog(p) {
+  let b = M.params.find((q) => q !== p && !q.exp && q.group === p.group)?.id || M.params.find((q) => q !== p)?.id;
+  const r = await ask('Combinar dois parâmetros (4 cantos)', (c) => [el('p', { className: 'soft', css: 'margin-top:6px' }, `Cria uma grade com ${p.name} × outro parâmetro (mínimo, padrão, máximo e as chaves que já existem). Em cada canto você corrige a forma quando os dois agem juntos (ex.: cabeça virada E para cima).`),
+    field('Com', select(M.params.filter((q) => q !== p && !q.exp).map((q) => [q.id, q.name]), b, (v) => { b = v; })), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Criar'), el('button', { onclick: () => c() }, 'Cancelar'))]);
+  if (!r) return; const q = P(b); snap(); for (const o of selObjs()) A.makeCombo(o, p, q);
+  values[p.id] = p.max; values[q.id] = q.max; afterEdit('Pronto. Os dois controles estão num canto: arraste os pontos para corrigir. Mude para outro canto e repita.');
+}
+async function linkDialog(p) {
+  const ch = new Set([p.id]);
+  const r = await ask('Vincular parâmetros', (c) => [el('p', { className: 'soft', css: 'margin-top:6px' }, 'Mover um move os outros na mesma proporção. Cada um continua com seu ID, limites e chaves. Dois vinculados ganham um controle X/Y.'),
+    el('div', { css: 'max-height:40dvh;overflow:auto' }, ...M.params.filter((q) => q !== p && !q.exp).map((q) => el('label', { className: 'row' }, el('input', { type: 'checkbox', onchange: (e) => (e.target.checked ? ch.add(q.id) : ch.delete(q.id)) }), q.name + (q.link ? ' 🔗' : '')))),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Vincular'), el('button', { onclick: () => c() }, 'Cancelar'))]);
+  if (!r || ch.size < 2) return; snap(); A.link(M, [...ch]); right(); changed(); toast('Vinculados. Desvincule quando quiser.');
+}
+function xyPad(a, b) {
+  const c = el('canvas', { width: 180, height: 180, css: 'width:180px;height:180px;border-radius:12px;background:#edf3f6;touch-action:none;display:block;margin:8px auto 0' }), g = c.getContext('2d');
+  const draw = () => { g.clearRect(0, 0, 180, 180); g.fillStyle = '#c9d3da'; g.fillRect(90, 0, 1, 180); g.fillRect(0, 90, 180, 1); const x = ((curV(a) - a.min) / (a.max - a.min)) * 180, y = 180 - ((curV(b) - b.min) / (b.max - b.min)) * 180; g.fillStyle = '#c81f42'; g.beginPath(); g.arc(x, y, 9, 0, 7); g.fill(); };
+  const set = (e) => { const r = c.getBoundingClientRect(); values[a.id] = clamp(a.min + ((e.clientX - r.left) / r.width) * (a.max - a.min), a.min, a.max); values[b.id] = clamp(b.max - ((e.clientY - r.top) / r.height) * (b.max - b.min), b.min, b.max); draw(); };
+  c.onpointerdown = (e) => { c.setPointerCapture(e.pointerId); set(e); c.onpointermove = set; }; c.onpointerup = () => { c.onpointermove = null; right(); };
+  draw(); return el('div', {}, el('p', { className: 'soft', css: 'font-size:12px;margin:8px 0 0;text-align:center' }, `X: ${a.name} · Y: ${b.name}`), c);
+}
+async function batchDialog() {
+  const ch = new Set(), d = { group: '', interp: '' };
+  const r = await ask('Editar parâmetros em lote', (c) => [el('div', { css: 'max-height:36dvh;overflow:auto;margin-top:6px' }, ...M.params.filter((q) => !q.exp).map((q) => el('label', { className: 'row' }, el('input', { type: 'checkbox', onchange: (e) => (e.target.checked ? ch.add(q.id) : ch.delete(q.id)) }), `${q.name} `, el('small', { className: 'soft' }, q.group || '')))),
+    field('Mover para o grupo/pasta', el('input', { type: 'text', placeholder: 'ex.: cabeça/olhos', oninput: (e) => { d.group = e.target.value.trim(); } })),
+    field('Interpolação', select([['', '(não mudar)'], ...Object.entries(INTERP)], '', (v) => { d.interp = v; })),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c('ok') }, 'Aplicar'), el('button', { onclick: () => c('link') }, '🔗 Vincular escolhidos'), el('button', { onclick: () => c() }, 'Cancelar'))]);
+  if (!r || !ch.size) return;
+  if (r === 'link') { if (ch.size < 2) return toast('Escolha dois ou mais.'); snap(); A.link(M, [...ch]); }
+  else { snap(); for (const q of M.params) if (ch.has(q.id)) { if (d.group) { q.group = d.group; openGroups.add(d.group); } if (d.interp) q.interp = d.interp; } }
+  rebuild(); right(); changed(); toast(`${ch.size} parâmetro(s) atualizados.`);
+}
+async function validateDialog() {
+  const l = A.validate(M);
+  const r = await ask('Validar modelo', (c) => [l.length ? el('ul', { css: 'max-height:40dvh;overflow:auto' }, ...l.map((t) => el('li', {}, t))) : el('p', { css: 'margin-top:8px' }, '✓ Nenhum problema encontrado nos parâmetros, chaves, combinações e Glue.'),
+    el('div', { className: 'row' }, l.length ? el('button', { className: 'primary', onclick: () => c(true) }, 'Corrigir o que der') : null, el('button', { onclick: () => c() }, 'Fechar'))]);
+  if (r) { snap(); A.validate(M, true); afterEdit('Corrigido. Dá para desfazer.'); }
+}
+// Glue: duas malhas escolhidas ficam presas pelos vértices que se tocam.
+function glueBlock(o) {
+  const mine = (M.glue || []).filter((g) => g.a === o.id || g.b === o.id), other = sel.length === 2 ? obj(sel[1]) : null;
+  return el('div', { css: 'margin-top:8px' }, other && isMesh(other) ? el('button', { onclick: () => { const pairs = gluePairs(M, o, other, 8); if (!pairs.length) return toast('As duas peças não têm pontos encostados. Aproxime os pontos da borda (Editar malha) e tente de novo.', 5000); snap(); (M.glue ||= []).push({ id: uid(), a: o.id, b: other.id, pairs, w: 0.5 }); afterEdit(`Glue criado com ${pairs.length} ponto(s).`); } }, `Colar (Glue) com ${other.name}`) : null,
+    ...mine.map((g) => el('div', { className: 'row', css: 'font-size:12.5px' }, `Glue com ${obj(g.a === o.id ? g.b : g.a)?.name} (${g.pairs.length} pts)`, el('input', { type: 'range', min: 0, max: 1, step: 0.05, value: g.w, label: 'Quem segue quem', css: 'width:80px', onchange: (e) => { snap(); g.w = +e.target.value; stamp++; changed(); } }), el('button', { className: 'danger', onclick: () => { snap(); M.glue = M.glue.filter((x) => x !== g); afterEdit('Glue removido.'); } }, '×'))));
+}
+
+// ---------- editor da timeline de um movimento (keyframes: tempo e valor) ----------
+async function motionEditor(mo) {
+  const ids = Object.keys(mo.tracks); if (!ids.length) return toast('Este movimento não tem trilhas.');
+  let pid = ids[0], t0 = 0, t1 = mo.dur, cursor = 0, pmode = 'keep', dr = null;
+  const W = 640, H = 200, cv = el('canvas', { width: W, height: H, css: 'width:100%;border-radius:10px;background:#edf3f6;touch-action:none' }), g = cv.getContext('2d'), info = el('p', { className: 'soft', css: 'font-size:12.5px;margin:4px 0' });
+  const tr = () => mo.tracks[pid], par = () => P(pid) || { min: -1, max: 1, def: 0 }, X = (t) => (t / mo.dur) * W, Y = (v) => H - 10 - ((v - par().min) / (par().max - par().min || 1)) * (H - 20);
+  const draw = () => {
+    g.clearRect(0, 0, W, H); g.fillStyle = 'rgba(200,31,66,.12)'; g.fillRect(X(t0), 0, X(t1) - X(t0), H); g.fillStyle = '#221d33'; g.fillRect(X(cursor), 0, 1.5, H);
+    const l = tr(); g.strokeStyle = '#c81f42'; g.lineWidth = 2; g.beginPath(); l.forEach(([t, v], i) => (i ? g.lineTo(X(t), Y(v)) : g.moveTo(X(t), Y(v)))); g.stroke();
+    g.fillStyle = '#221d33'; if (l.length < 200) for (const [t, v] of l) g.fillRect(X(t) - 3, Y(v) - 3, 6, 6);
+    info.textContent = `${tr().length} keyframes · trecho ${t0.toFixed(2)}–${t1.toFixed(2)} s · cursor ${cursor.toFixed(2)} s` + (kfClip ? ` · copiado: ${kfClip.keys.length} de ${P(kfClip.from)?.name || kfClip.from}` : '');
+  };
+  const tAt = (e) => { const r = cv.getBoundingClientRect(); return clamp(((e.clientX - r.left) / r.width) * mo.dur, 0, mo.dur); };
+  cv.onpointerdown = (e) => {
+    cv.setPointerCapture(e.pointerId); const r = cv.getBoundingClientRect(), px = (e.clientX - r.left) * (W / r.width), py = (e.clientY - r.top) * (H / r.height), l = tr();
+    const k = l.findIndex(([t, v]) => Math.abs(X(t) - px) < 8 && Math.abs(Y(v) - py) < 8);
+    if (k >= 0) { snap(); dr = { k }; } else { const t = tAt(e); dr = { a: t }; cursor = t; t0 = t1 = t; } draw();
+  };
+  cv.onpointermove = (e) => { if (!dr) return; if (dr.k !== undefined) { const r = cv.getBoundingClientRect(), py = (e.clientY - r.top) * (H / r.height), p = par(); tr()[dr.k][1] = +clamp(p.min + ((H - 10 - py) / (H - 20)) * (p.max - p.min), p.min, p.max).toFixed(4); } else { const t = tAt(e); t0 = Math.min(dr.a, t); t1 = Math.max(dr.a, t); } draw(); };
+  cv.onpointerup = () => { if (dr?.k !== undefined) changed(); dr = null; };
+  const act = (f) => () => { snap(); f(); changed(); draw(); };
+  await ask('Timeline: ' + mo.name, (c) => [
+    el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:4px' }, 'Keyframes são valores no tempo (diferente de copiar o ponto/keyform de um parâmetro). Arraste no fundo para escolher um trecho; arraste um ponto para mudar o valor.'),
+    field('Trilha (parâmetro)', select(ids.map((id) => [id, P(id)?.name || id]), pid, (v) => { pid = v; draw(); })), cv, info,
+    el('div', { className: 'row' }, el('button', { onclick: () => { kfClip = { from: pid, keys: A.copyKeys(tr(), t0, t1) }; draw(); toast(`${kfClip.keys.length} keyframe(s) copiados.`); } }, 'Copiar'),
+      el('button', { onclick: act(() => { kfClip = { from: pid, keys: A.cutKeys(tr(), t0, t1) }; }) }, 'Recortar'),
+      el('button', { onclick: () => { if (!kfClip) return toast('Copie keyframes primeiro.'); act(() => A.pasteKeys(tr(), kfClip.keys, cursor, P(kfClip.from), par(), pmode))(); } }, 'Colar no cursor'),
+      select([['keep', 'Manter valores'], ['clamp', 'Limitar ao mín/máx'], ['scale', 'Proporcional']], pmode, (v) => { pmode = v; })),
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: act(() => A.moveKeys(tr(), t0, t1, -0.1, mo.dur)) }, '◂ 0,1 s'), el('button', { onclick: act(() => A.moveKeys(tr(), t0, t1, 0.1, mo.dur)) }, '0,1 s ▸'),
+      el('button', { onclick: act(() => { const l = tr(), k = A.simplify(l, (par().max - par().min) * 0.004); l.splice(0, l.length, ...k); }) }, 'Simplificar'),
+      el('button', { onclick: act(() => { for (const id of Object.keys(mo.tracks)) { const l = mo.tracks[id], k = A.simplify(l, ((P(id)?.max ?? 1) - (P(id)?.min ?? 0)) * 0.004); l.splice(0, l.length, ...k); } }) }, 'Simplificar todas'),
+      el('button', { className: 'danger', onclick: act(() => { const l = tr(), keep = l.filter(([t]) => t < t0 - 1e-6 || t > t1 + 1e-6); l.splice(0, l.length, ...(keep.length ? keep : [l[0]])); }) }, 'Apagar trecho')),
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => { snap(); M.motions.push({ ...structuredClone(mo), id: 'mo-' + uid(), name: mo.name + ' (espelhado)', tracks: A.mirrorMotion(M, mo) }); changed(); toast('Movimento espelhado criado.'); } }, '⇋ Espelhar movimento'), el('button', { className: 'primary', onclick: () => c() }, 'Fechar'))]);
+  right();
+}
