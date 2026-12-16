@@ -224,13 +224,13 @@ async function saveVideo({ blob, mime, duration }) {
 const stamp = (t) => { const d = new Date(t), z = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}h${z(d.getMinutes())}m${z(d.getSeconds())}`; };
 function download(blob, name) { const a = el('a', { href: URL.createObjectURL(blob), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
 function openVideo(v) {
-  const d = $('#player'), vid = d.querySelector('video'), name = `rubiaarts-${stamp(v.created)}.${v.mime.includes('mp4') ? 'mp4' : 'webm'}`, file = new File([v.blob], name, { type: v.mime });
+  const d = $('#player'), vid = d.querySelector('video'), name = `kemono-studio-${stamp(v.created)}.${v.mime.includes('mp4') ? 'mp4' : 'webm'}`, file = new File([v.blob], name, { type: v.mime });
   const url = vid.src = URL.createObjectURL(v.blob); const can = navigator.canShare?.({ files: [file] });
   $('#v-share').hidden = !can; $('#v-share').onclick = () => navigator.share({ files: [file] }).catch((e) => { if (e.name !== 'AbortError') toast('Não consegui compartilhar. Use Baixar.'); });
   $('#v-save').onclick = () => { download(v.blob, name); toast('O vídeo foi para a pasta Downloads.'); }; $('#v-close').onclick = () => d.close();
   d.onclose = () => { vid.pause(); vid.removeAttribute('src'); vid.load(); URL.revokeObjectURL(url); }; d.showModal();
 }
-function takePhoto() { canvas.toBlob((b) => { download(b, `rubiaarts-${stamp(Date.now())}.png`); toast('A foto foi para a pasta Downloads.'); }, 'image/png'); }
+function takePhoto() { canvas.toBlob((b) => { download(b, `kemono-studio-${stamp(Date.now())}.png`); toast('A foto foi para a pasta Downloads.'); }, 'image/png'); }
 function cleanScreen(on) {
   document.body.classList.toggle('clean', on); layout();
   if (on) { document.documentElement.requestFullscreen?.().catch(() => {}); toast('Toque na tela para voltar.'); } else if (document.fullscreenElement) document.exitFullscreen();

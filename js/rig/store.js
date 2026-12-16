@@ -136,7 +136,7 @@ export async function exportZip(m) {
 }
 export async function importZip(file) {
   const { unzipSync, strFromU8 } = await import('../../vendor/fflate.js'), z = unzipSync(new Uint8Array(await file.arrayBuffer()));
-  const j = z['modelo.rig.json']; if (!j) throw new Error('Esse .zip não é um modelo de rig do RúbiaArts.');
+  const j = z['modelo.rig.json']; if (!j) throw new Error('Esse .zip não é um modelo de rig do Kemono Studio.');
   const m = JSON.parse(strFromU8(j)); delete m.format; if (!m.meshes || !m.params) throw new Error('O arquivo do modelo está incompleto.');
   m.id = Date.now().toString(36) + rid().slice(0, 4); m.type = 'rig'; m.updated = Date.now();
   const media = []; for (const t of m.textures) { const b = z[`texturas/${t.id}.png`]; if (b) media.push({ id: texKey(m.id, t.id), blob: new Blob([b], { type: 'image/png' }), name: t.name }); }
