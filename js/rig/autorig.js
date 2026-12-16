@@ -3,21 +3,16 @@
 // refina cada forma depois, no editor. Nomes aceitos em português e inglês.
 import { addKey, findParam, newRot, newWarp, warpRest, reparent } from './engine.js';
 import { addPhysics } from './physics.js';
+import { typeOf, fold, library } from './keywords.js';
+import { rigObject } from './objrig.js';
 
-const strip = (s) => (s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+const HAIR = new Set(['cabelo', 'franja', 'mecha', 'rabo', 'tranca']);
+const KIND = { sobrancelha: 'brow', iris: 'iris', olho: 'eye', lingua: 'tongue', boca: 'mouth', bochecha: 'cheek', nariz: 'nose', orelha: 'ear', rosto: 'face' };
+// Tipo da peça para o rig automático, pela biblioteca central de palavras-chave (keywords.js).
 export function kindOf(name) {
-  const n = strip(name);
-  if (/cabel|hair|franja|bang|mecha|tranca|rabo|fringe/.test(n)) return /tras|atras|back|costa/.test(n) ? 'hairBack' : /lado|side|lateral/.test(n) ? 'hairSide' : 'hairFront';
-  if (/sobrancel|brow/.test(n)) return 'brow';
-  if (/iris|pupil|eyeball|highlight|brilho/.test(n)) return 'iris';
-  if (/olho|eye|cilio|lash|palpebra|lid|sclera|branco/.test(n)) return 'eye';
-  if (/lingua|tongue/.test(n)) return 'tongue';
-  if (/boca|mouth|labio|lip|dente|teeth/.test(n)) return 'mouth';
-  if (/corad|blush|bochecha|cheek|rubor/.test(n)) return 'cheek';
-  if (/nariz|nose/.test(n)) return 'nose';
-  if (/orelha|\bear\b|ears?\b/.test(n)) return 'ear';
-  if (/rosto|face|cabeca|head|skin/.test(n)) return 'face';
-  return 'body';
+  const t = typeOf(name); if (!t) return 'body';
+  if (HAIR.has(t.id)) { const n = fold(name); return /tras|atras|back|costa/.test(n) ? 'hairBack' : /lado|side|lateral/.test(n) || ['rabo', 'tranca', 'mecha'].includes(t.id) ? 'hairSide' : 'hairFront'; }
+  return KIND[t.id] || (t.phys ? 'obj:' + t.id : 'body');
 }
 const HEAD = new Set(['face', 'eye', 'iris', 'brow', 'mouth', 'tongue', 'cheek', 'nose', 'ear', 'hairFront', 'hairSide', 'hairBack']);
 const FEATURES = new Set(['eye', 'iris', 'brow', 'mouth', 'tongue', 'cheek', 'nose']);
@@ -93,6 +88,16 @@ export function autoRig(m) {
   const hf = hairWarp('hairFront', 'Franja', 'ParamHairFront', warpHead, 0.03), hs = hairWarp('hairSide', 'Cabelo do lado', 'ParamHairSide', warpHead, 0.015), hb = hairWarp('hairBack', 'Cabelo de trás', 'ParamHairBack', rotHead, -0.035);
   if (hf) addPhysics(m, 'cabeloFrente'); if (hs) addPhysics(m, 'cabeloLado'); if (hb) addPhysics(m, 'cabeloTras');
   if (hf || hs || hb) done.push('cabelo com física');
+
+  // acessórios e roupas com física própria (laço, brinco, capa, cauda...): um parâmetro e um balanço para cada tipo e lado
+  const lib = library(), objs = new Map();
+  for (const x of m.meshes) { const k = kinds.get(x); if (!k.startsWith('obj:') || x.parent) continue; const b = box([x]), inHead = b.cy < face.y1 + face.h * 0.3 && b.cx > head.x - head.w * 0.2 && b.cx < head.x1 + head.w * 0.2, side = Math.abs(b.cx - face.cx) < face.w * 0.15 ? '' : b.cx > face.cx ? 'L' : 'R', key = k + side; if (!objs.has(key)) objs.set(key, { t: lib.find((q) => 'obj:' + q.id === k), side, list: [], inHead }); objs.get(key).list.push(x); }
+  for (const [, g] of objs) {
+    if (!g.t) continue; const base = 'Param' + g.t.id[0].toUpperCase() + g.t.id.slice(1) + (g.side || ''), name = g.t.name + (g.side ? (g.side === 'L' ? ' esquerdo(a)' : ' direito(a)') : '') + ': balanço';
+    for (const x of g.list) reparent(m, x, g.inHead ? warpHead.id : warpBody.id);
+    rigObject(m, { id: base, name, meshes: g.list, motion: 'balanco', phys: g.t.phys, group: 'objetos', type: g.t.id });
+    done.push(name.toLowerCase() + ' com física');
+  }
 
   // peças no lugar
   for (const x of m.meshes) {

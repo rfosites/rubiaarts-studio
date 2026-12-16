@@ -1,4 +1,5 @@
 // Arte: desenho com camadas e animação quadro a quadro.
+import { perf } from './perf.js';
 import { db, persistStorage } from './db.js';
 import { Doc, BRUSHES, BLENDS, newWork, newLayer, deleteWork, mk, sizeError, resizeWork } from './engine.js';
 import { $, el, icon, toast, ask, confirmBox, deliver, slug, store, artDay, offline, dims } from './ui.js';
@@ -8,7 +9,7 @@ const cv = $('#view'), ed = $('#ed');
 let g, doc = null, work = null, view = { s: 1, x: 0, y: 0, r: 0 }, raf = 0, playing = null, onionImg = [], openLayer = false;
 const opt = Object.assign({ tool: 'brush', brush: 'lapis', color: '#221d33', sizes: {}, opacity: 1, eraser: 40, shape: 'linha', stab: 0.35, mirror: false, grid: false, persp: false, onion: 1, finger: true, press: 1, fast: true, recent: ['#221d33', '#c81f42', '#5b9be0', '#ffd23f'] }, store.get('arte', {}));
 const keep = () => store.set('arte', opt);
-const size = () => (opt.tool === 'eraser' ? opt.eraser : opt.sizes[opt.brush] || BRUSHES[opt.brush].def);
+const size = () => (opt.tool === 'liquify' ? opt.liqSize || 90 : opt.tool === 'eraser' ? opt.eraser : opt.sizes[opt.brush] || BRUSHES[opt.brush].def);
 const isAnim = () => work?.type === 'anim';
 
 const FPS = [6, 8, 12, 15, 24, 30];
@@ -23,7 +24,9 @@ function screenBox(r, m) { // área do desenho -> pixels da tela
 }
 const join = (a, b) => (a && b ? [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])] : a || b);
 function paint() {
-  cancelAnimationFrame(raf); raf = 0; if (!doc) return; painted = performance.now();
+  cancelAnimationFrame(raf); raf = 0; if (!doc) return; painted = performance.now(); try { paintNow(); } finally { perf.frame(performance.now() - painted); }
+}
+function paintNow() {
   const areas = doc.compose(), tail = tip(), nb = tail && screenBox(tail.box, 3), all = whole || playing || !doc.live; whole = false;
   if (all) { scene(); if (tail) drawTip(tail); tailBox = nb; return; }
   let b = join(tailBox, nb); for (const r of areas) b = join(b, screenBox(r, 3)); tailBox = nb; if (!b) return;
@@ -96,6 +99,7 @@ function down(e) {
   if (t === 'fill') { doc.fill(p.x, p.y, opt.color); used(); changed(); return draw(); }
   if (t === 'text') return addText(p);
   if (t === 'lasso') { lasso = [p]; return; }
+  if (t === 'liquify') { if (doc.L.lock) return toast('Esta camada está travada.'); doc.liqBegin(); stroke = { liq: true, last: p, s: { ...p }, raw: p, trail: [] }; liqAt(p, p); return draw(); }
   if (t === 'move') { if (doc.lift()) floatBar(); else toast('Esta camada está vazia.'); return draw(); }
   const erase = t === 'eraser';
   stroke = { s: { ...p }, raw: p, trail: [{ x: p.x, y: p.y, t: e.timeStamp }], used: !erase };
@@ -115,18 +119,20 @@ function move(e) {
   if (drag) return dragFloat({ ...toDoc(s) });
   if (lasso) { for (const q of list) lasso.push(toDoc(spot(q))); return draw(); }
   if (!stroke) return; if (stroke.pick) return pickAt(toDoc(s));
+  if (stroke.liq) { for (const q of list) { const p = { ...toDoc(spot(q)), p: pressure(q) }; if (Math.hypot(p.x - stroke.last.x, p.y - stroke.last.y) < Math.max(1.5, size() * 0.06)) continue; liqAt(stroke.last, p); stroke.last = p; perf.input(q.timeStamp); } return draw(); }
   if (stroke.direct) return; feed(list); drawStroke();
 }
 // Chrome entrega a caneta antes do movimento comum (pointerrawupdate): desenha na hora, sem esperar o próximo quadro.
+function liqAt(a, b) { doc.liqDab(a, b, size(), clamp(opt.opacity * (0.35 + 0.65 * (b.p ?? 1)), 0.05, 1), opt.liq || 'empurrar'); }
 function raw(e) {
-  if (!opt.fast || !stroke || stroke.pick || pinch || drag || lasso || !pts.has(e.pointerId) || e.pointerType === 'touch') return;
+  if (!opt.fast || !stroke || stroke.pick || stroke.liq || pinch || drag || lasso || !pts.has(e.pointerId) || e.pointerType === 'touch') return;
   const l = e.getCoalescedEvents?.() || []; stroke.direct = true; pts.set(e.pointerId, spot(e)); feed(l.length ? l : [e]); drawStroke(true);
 }
 function feed(list) {
   for (const q of list) {
     const p = { ...toDoc(spot(q)), p: pressure(q) }; stroke.raw = p; const k = doc.live?.shape ? 1 : 1 - opt.stab * 0.88; // estabilizador
     stroke.s = { x: stroke.s.x + (p.x - stroke.s.x) * k, y: stroke.s.y + (p.y - stroke.s.y) * k, p: stroke.s.p + (p.p - stroke.s.p) * Math.max(k, 0.4) }; doc.extend({ ...stroke.s });
-    stroke.trail.push({ x: p.x, y: p.y, t: q.timeStamp }); if (stroke.trail.length > 24) stroke.trail.shift();
+    stroke.trail.push({ x: p.x, y: p.y, t: q.timeStamp }); perf.input(q.timeStamp); if (stroke.trail.length > 24) stroke.trail.shift();
   }
   hover = null;
 }
@@ -136,6 +142,7 @@ function up(e) {
   if (pinch) { if (!pts.size) pinch = null; else if (!pinch.one) pinch = { one: true, v: { ...view }, ...[...pts.values()][0] }; return; }
   drag = null;
   if (lasso) { const l = lasso; lasso = null; if (l.length > 8 && doc.lift(l)) floatBar(); else toast('Faça uma volta em torno de um desenho desta camada.'); return draw(); }
+  if (stroke?.liq) { stroke = null; if (doc.liqEnd()) { used(); changed(); } return draw(); }
   if (stroke) { const s = stroke; stroke = null; if (s.pick) return; if (!doc.live?.shape && opt.stab > 0.05) doc.extend({ ...s.raw }); doc.end(); if (s.used) used(); changed(); draw(); }
 }
 function cancelStroke() { stroke = null; doc.cancel(); draw(); }
@@ -274,12 +281,12 @@ async function mergeL() {
 async function fixL() { const L = doc.L, i = doc.layer, cur = doc.peek(doc.key()); L.fixed = !L.fixed; const k = doc.key(doc.frame, i); if (cur && !work.cells[k]) { doc.own(k).getContext('2d').drawImage(cur, 0, 0); doc.touch(k); } await doc.ensure(doc.frame); afterL(); thumbs(); }
 
 // ---------- barra de cima e ferramentas ----------
-const TOOLS = [['brush', 'Pincel'], ['eraser', 'Borracha'], ['fill', 'Balde'], ['pick', 'Conta-gotas'], ['lasso', 'Laço: selecionar e mover'], ['move', 'Mover e transformar'], ['shape', 'Formas'], ['text', 'Texto']];
-function setTool(t) { if (doc.float) drop(true); if (t === 'shape' && opt.tool === 'shape') { const l = ['linha', 'retangulo', 'elipse']; opt.shape = l[(l.indexOf(opt.shape) + 1) % 3]; } opt.tool = t; keep(); document.querySelectorAll('[data-t]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.t === t)); if (t === 'shape') toast({ linha: 'Linha', retangulo: 'Retângulo', elipse: 'Elipse' }[opt.shape] + ' (toque de novo para trocar)', 1800); sliders(); draw(); }
+const TOOLS = [['brush', 'Pincel'], ['eraser', 'Borracha'], ['fill', 'Balde'], ['pick', 'Conta-gotas'], ['lasso', 'Laço: selecionar e mover'], ['move', 'Mover e transformar'], ['liquify', 'Caneta mágica (liquify): empurrar, inchar, encolher'], ['shape', 'Formas'], ['text', 'Texto']];
+function setTool(t) { if (doc.float) drop(true); if (t === 'liquify' && opt.tool === 'liquify') { const l = ['empurrar', 'inchar', 'encolher']; opt.liq = l[(l.indexOf(opt.liq || 'empurrar') + 1) % 3]; } if (t === 'liquify') toast('Caneta mágica: ' + (opt.liq || 'empurrar') + ' (toque de novo para trocar; a força é a opacidade)', 2200); if (t === 'shape' && opt.tool === 'shape') { const l = ['linha', 'retangulo', 'elipse']; opt.shape = l[(l.indexOf(opt.shape) + 1) % 3]; } opt.tool = t; keep(); document.querySelectorAll('[data-t]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.t === t)); if (t === 'shape') toast({ linha: 'Linha', retangulo: 'Retângulo', elipse: 'Elipse' }[opt.shape] + ' (toque de novo para trocar)', 1800); sliders(); draw(); }
 function sliders() { const a = $('#s-size'); if (!a) return; a.value = Math.sqrt(size()); $('#n-size').textContent = size(); $('#s-op').value = opt.opacity; $('#n-op').textContent = Math.round(opt.opacity * 100) + '%'; }
 function chrome() {
   $('#tools').replaceChildren(...TOOLS.map(([id, n]) => el('button', { data: { t: id }, pressed: opt.tool === id, label: n, onclick: () => setTool(id) }, icon(id))), el('div', { className: 'now' }),
-    el('label', { className: 'vs' }, 'Grossura', el('input', { id: 's-size', type: 'range', min: 1, max: 17.5, step: 0.1, oninput: (e) => { const v = Math.max(1, Math.round(e.target.value ** 2)); if (opt.tool === 'eraser') opt.eraser = v; else opt.sizes[opt.brush] = v; sliders(); }, onchange: keep }), el('span', { id: 'n-size' })),
+    el('label', { className: 'vs' }, 'Grossura', el('input', { id: 's-size', type: 'range', min: 1, max: 17.5, step: 0.1, oninput: (e) => { const v = Math.max(1, Math.round(e.target.value ** 2)); if (opt.tool === 'liquify') opt.liqSize = v; else if (opt.tool === 'eraser') opt.eraser = v; else opt.sizes[opt.brush] = v; sliders(); }, onchange: keep }), el('span', { id: 'n-size' })),
     el('label', { className: 'vs' }, 'Opacidade', el('input', { id: 's-op', type: 'range', min: 0.05, max: 1, step: 0.01, oninput: (e) => { opt.opacity = +e.target.value; sliders(); }, onchange: keep }), el('span', { id: 'n-op' })));
   $('#top').replaceChildren(el('button', { label: 'Voltar', onclick: leave }, icon('left')), el('input', { type: 'text', value: work.name, label: 'Nome do trabalho', maxLength: 40, oninput: (e) => { work.name = e.target.value.trim() || 'Sem título'; changed(); } }), el('span', { id: 'saved' }, 'Salvo'),
     el('button', { id: 'b-undo', label: 'Desfazer', onclick: () => doUndo(true) }, icon('undo')), el('button', { id: 'b-redo', label: 'Refazer', onclick: () => doUndo(false) }, icon('redo')), el('button', { label: 'Ajustar à tela', onclick: fit }, icon('full')), el('span', { className: 'sp' }),

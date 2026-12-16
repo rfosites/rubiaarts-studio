@@ -139,3 +139,17 @@ export function exp3(m, e) {
   const Blend = { set: 'Overwrite', add: 'Add', mul: 'Multiply' };
   return { Type: 'Live2D Expression', FadeInTime: e.fadeIn, FadeOutTime: e.fadeOut, Parameters: [...e.set.map((s) => ({ Id: s.param, Value: s.v, Blend: Blend[s.mode] || 'Overwrite' })), { Id: e.param, Value: 1, Blend: 'Overwrite' }] };
 }
+
+// Traz mais arte para um modelo já aberto (PSD com camadas ou imagens soltas), sem mexer no que já existe.
+// As peças novas entram por cima de tudo, na mesma posição do arquivo (PSD) ou no centro (imagens).
+export async function addArt(m, files, onStep = () => {}) {
+  const psd = files.find((f) => /\.psd$/i.test(f.name)), { m: src, media } = psd ? await fromPsd(psd, onStep) : await fromImages(files, onStep);
+  const k = Math.min(m.w / src.w, m.h / src.h, 1), dx = (m.w - src.w * k) / 2, dy = (m.h - src.h * k) / 2, zTop = Math.max(0, ...m.meshes.map((x) => x.z));
+  const partMap = new Map([['p-root', 'p-root']]);
+  for (const p of src.parts) if (p.id !== 'p-root') { const id = 'p-' + rid(); partMap.set(p.id, id); m.parts.push({ ...p, id, parent: null }); }
+  for (const p of src.parts) if (p.id !== 'p-root') m.parts.find((q) => q.id === partMap.get(p.id)).parent = partMap.get(p.parent) || 'p-root';
+  const out = [], idMap = new Map();
+  for (const x of src.meshes) { const t = src.textures.find((q) => q.id === x.tex), nt = { ...t, id: 't-' + rid(), x: t.x * k + dx, y: t.y * k + dy, w: t.w * k, h: t.h * k }; m.textures.push(nt); const r = media.find((q) => q.id === texKey(src.id, t.id)); out.push({ id: texKey(m.id, nt.id), blob: r.blob, name: r.name }); const nm = { ...x, id: 'm-' + rid(), tex: nt.id, part: partMap.get(x.part) || 'p-root', z: zTop + x.z, verts: x.verts.map((v, i) => v * k + (i % 2 ? dy : dx)) }; idMap.set(x.id, nm.id); m.meshes.push(nm); }
+  for (const x of m.meshes) if (x.mask?.length) x.mask = x.mask.map((id) => idMap.get(id) || id);
+  await db.putAll({ media: out }); return src.meshes.map((x) => idMap.get(x.id));
+}

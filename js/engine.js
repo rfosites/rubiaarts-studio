@@ -188,6 +188,29 @@ export class Doc {
   }
   cancel() { const r = this.live?.r; this.g.strokeC.clearRect(0, 0, this.w, this.h); this.live = null; if (r) this.refresh(r); }
 
+  // ---------- liquify (caneta mágica): empurra, incha ou encolhe a camada atual ----------
+  // Cada toque lê só a área do pincel, amostra a imagem deslocada (bilinear) e devolve no lugar.
+  // A camada inteira entra no desfazer antes do primeiro toque.
+  liqBegin() { const key = this.key(); this.own(key); this.push(key); this.liq = { key, r: null }; }
+  liqDab(a, b, size, force, mode) {
+    const L = this.liq; if (!L) return null; const src = this.peek(L.key), R = Math.max(4, size / 2), x0 = Math.max(0, Math.floor(b.x - R)), y0 = Math.max(0, Math.floor(b.y - R)), x1 = Math.min(this.w, Math.ceil(b.x + R)), y1 = Math.min(this.h, Math.ceil(b.y + R)), w = x1 - x0, h = y1 - y0;
+    if (w < 2 || h < 2) return null;
+    const g = src.getContext('2d', { willReadFrequently: true }), im = g.getImageData(x0, y0, w, h), s = im.data, out = new Uint8ClampedArray(s), dx = b.x - a.x, dy = b.y - a.y, cx = b.x - x0, cy = b.y - y0;
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const ox = x - cx, oy = y - cy, d = Math.hypot(ox, oy) / R; if (d >= 1) continue;
+      const f = (1 - d * d) ** 2 * force; let sx, sy;
+      if (mode === 'inchar') { sx = cx + ox * (1 - f * 0.5); sy = cy + oy * (1 - f * 0.5); } else if (mode === 'encolher') { sx = cx + ox * (1 + f * 0.5); sy = cy + oy * (1 + f * 0.5); } else { sx = x - dx * f; sy = y - dy * f; }
+      sx = clamp(sx, 0, w - 1.001); sy = clamp(sy, 0, h - 1.001);
+      const ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy, i00 = (iy * w + ix) * 4, i10 = i00 + 4, i01 = i00 + w * 4, i11 = i01 + 4, o = (y * w + x) * 4;
+      // mistura com alfa pré-multiplicado, para a borda transparente não escurecer
+      const A = [s[i00 + 3] * (1 - fx) * (1 - fy), s[i10 + 3] * fx * (1 - fy), s[i01 + 3] * (1 - fx) * fy, s[i11 + 3] * fx * fy], a4 = A[0] + A[1] + A[2] + A[3];
+      out[o + 3] = a4; if (a4 > 0) for (let c = 0; c < 3; c++) out[o + c] = (s[i00 + c] * A[0] + s[i10 + c] * A[1] + s[i01 + c] * A[2] + s[i11 + c] * A[3]) / a4;
+    }
+    im.data.set(out); g.putImageData(im, x0, y0);
+    const r = { x: x0, y: y0, w, h }; L.r = L.r ? union(L.r, r) : r; this.refresh(r); return r;
+  }
+  liqEnd() { const L = this.liq; this.liq = null; if (L?.r) this.touch(L.key); return !!L?.r; }
+
   // ---------- desfazer ----------
   push(key, r = this.full) {
     const c = mk(r.w, r.h), src = this.peek(key); if (src) c.getContext('2d').drawImage(src, -r.x, -r.y);

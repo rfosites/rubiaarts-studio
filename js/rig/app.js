@@ -12,6 +12,9 @@ import { RigRenderer, fit } from './render.js';
 import { RigRuntime, VoiceReader, SOURCES } from './runtime.js';
 import { autoRig } from './autorig.js';
 import * as S from './store.js';
+import * as K from './keywords.js';
+import { rigObject, MOTIONS } from './objrig.js';
+import { perf } from '../perf.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
 let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
@@ -33,7 +36,7 @@ const num = (v, d = 2) => (Math.round(v * 10 ** d) / 10 ** d).toString();
 function busy(text) { const b = el('div', { className: 'busy' }, text); document.body.append(b); return { say: (t) => { b.textContent = t; }, done: () => b.remove() }; }
 const field = (label, input) => el('label', { className: 'f' }, label, input);
 function slider(label, v, min, max, step, set, fmt = (x) => num(x)) {
-  const out = el('output', {}, fmt(v)), i = el('input', { type: 'range', min, max, step, value: v, oninput: () => { set(+i.value); out.textContent = fmt(+i.value); }, onchange: () => changed() });
+  const out = el('output', {}, fmt(v)), i = el('input', { type: 'range', min, max, step, value: v, oninput: () => { set(+i.value); stamp++; out.textContent = fmt(+i.value); }, onchange: () => changed() });
   return el('label', { className: 'f' }, el('span', { css: 'display:flex;justify-content:space-between' }, label, out), i);
 }
 const select = (opts, v, on) => { const s = el('select', { onchange: () => on(s.value) }, ...opts.map(([k, t]) => el('option', { value: k, selected: k === v }, t))); return s; };
@@ -65,8 +68,15 @@ async function importWith(fn) {
   try { const { m, media } = await fn(b.say); b.say('Guardando…'); await db.putAll({ media, avatars: [m] }); b.done(); await openModel(m.id); toast(`${m.meshes.length} peças prontas. Experimente o Rig automático no painel da direita.`, 6000); }
   catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui importar.', 7000); }
 }
-$('#f-art').onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; if (!fs.length) return; const psd = fs.find((f) => /\.psd$/i.test(f.name)); importWith((say) => (psd ? S.fromPsd(psd, say) : S.fromImages(fs, say))); };
+$('#f-art').onchange = (e) => { const fs = [...e.target.files]; e.target.value = ''; if (!fs.length) return; if (addArt) { addArt = false; return addArtNow(fs); } const psd = fs.find((f) => /\.psd$/i.test(f.name)); importWith((say) => (psd ? S.fromPsd(psd, say) : S.fromImages(fs, say))); };
 $('#f-zip').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importWith(() => S.importZip(f)); };
+
+let addArt = false;
+async function addArtNow(fs) {
+  const b = busy('Trazendo a arte…'); snap();
+  try { const ids = await S.addArt(M, fs, b.say), n = ids.length; sel = ids; multi = true; tool = 'xf'; const tex = await S.loadTextures(M); for (const [tid, bmp] of tex) { if (!R.tex.has(tid)) R.setTexture(tid, bmp); bmp.close(); } rebuild(); await saveNow(); b.done(); ui(); toast(n + ' peças novas. Elas ficaram selecionadas: use Transformar para posicionar.', 6000); }
+  catch (e) { console.error(e); b.done(); undoL.pop(); toast(e.message || 'Não consegui trazer a arte.', 6000); }
+}
 
 // ---------- abrir ----------
 function normalize(m) {
@@ -93,7 +103,8 @@ async function gcTextures() { const used = new Set(M.meshes.map((x) => x.tex)), 
 
 // ---------- salvar e desfazer ----------
 let saveT;
-function changed() { if (!M) return; $('#saved').textContent = 'Salvando…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 1500); }
+let stamp = 0;
+function changed() { stamp++; if (!M) return; $('#saved').textContent = 'Salvando…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 1500); }
 async function saveNow() {
   if (!M) return; clearTimeout(saveT); needThumb = true; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   try { await S.saveModel(M); $('#saved').textContent = 'Salvo'; } catch (e) { console.error(e); $('#saved').textContent = 'Não salvou'; toast('O tablet está sem espaço para salvar.', 6000); }
@@ -102,23 +113,25 @@ function snap() { undoL.push(JSON.stringify(M)); if (undoL.length > 80) undoL.sh
 function restore(s) { M = normalize(JSON.parse(s)); ev = new Evaluator(M); rt = new RigRuntime(M); R.prune(M.meshes); sel = sel.filter((id) => obj(id)); vsel.clear(); if (curExp) curExp = M.expressions.find((e) => e.id === curExp.id) || null; if (editExp) editExp = M.expressions.find((e) => e.id === editExp.id) || null; for (const p of M.params) values[p.id] ??= p.def; ui(); changed(); }
 function undo() { if (!undoL.length) return; redoL.push(JSON.stringify(M)); restore(undoL.pop()); }
 function redo() { if (!redoL.length) return; undoL.push(JSON.stringify(M)); restore(redoL.pop()); }
-function rebuild() { ev.rebuild(); rt.rebuild(); }
+function rebuild() { stamp++; ev.rebuild(); rt.rebuild(); }
 
 // ---------- tela ----------
 function resize() { const r = area.getBoundingClientRect(); DPR = Math.min(2, devicePixelRatio || 1); for (const c of [gl, ov]) { c.width = Math.max(1, Math.round(r.width * DPR)); c.height = Math.max(1, Math.round(r.height * DPR)); } }
 function fitView() { const r = area.getBoundingClientRect(), k = Math.min(r.width / M.w, r.height / M.h) * 0.9; view = { k, x: (r.width - M.w * k) / 2, y: (r.height - M.h * k) / 2 }; }
 new ResizeObserver(() => { if (M) resize(); }).observe(area);
 
-let last = performance.now(), look = null, voice = null;
+let last = performance.now(), look = null, voice = null, lastKey = '';
 function loop(t) {
   requestAnimationFrame(loop); if (!M || $('#ed').hidden) return;
   const dt = clamp((t - last) / 1000, 0.001, 0.1); last = t;
   try {
-    if (mode === 'model') { shown = tool === 'mesh' ? ev.defaults() : editExp ? withExp(values, editExp) : values; list = ev.run(shown); }
+    const t0 = performance.now(); let same = false;
+    if (mode === 'model') { shown = tool === 'mesh' ? ev.defaults() : editExp ? withExp(values, editExp) : values; const key = stamp + '|' + tool + '|' + JSON.stringify(shown) + '|' + view.k + ',' + view.x + ',' + view.y + '|' + solo + sel.join(); same = !drag && key === lastKey && !needThumb; lastKey = key; if (!same) list = ev.run(shown); }
     else { list = rt.frame(dt, { pose: mode === 'test' && cam.pose.present ? cam.pose : null, voice: mode === 'test' ? activeVoice() : null, base: mode === 'test' ? {} : mode === 'phys' ? values : {}, look: mode === 'expr' ? null : look, physics: mode !== 'expr' && M.auto.physics !== false, auto: mode === 'test' }); shown = rt.values; }
     if (needThumb) { needThumb = false; const l = ev.run(ev.defaults()), W = gl.width, H = gl.height; R.draw(l, fit(M.w, M.h, W, H, 0.02)); const c = document.createElement('canvas'); c.width = c.height = 240; const k = Math.min(W, H); c.getContext('2d').drawImage(gl, (W - k) / 2, (H - k) / 2, k, k, 0, 0, 240, 240); M.thumb = c.toDataURL('image/webp', 0.8); if (mode === 'model') list = ev.run(shown); }
     const only = solo && mode === 'model' && sel.length ? soloSet() : null;
-    R.draw(list, [view.k * DPR, 0, 0, view.k * DPR, view.x * DPR, view.y * DPR], { only, dim: 0.25 });
+    if (!same) R.draw(list, [view.k * DPR, 0, 0, view.k * DPR, view.x * DPR, view.y * DPR], { only, dim: 0.25 });
+    perf.frame(performance.now() - t0, same);
     overlay(); if (mode === 'test') meters();
   } catch (e) { console.error(e); }
 }
@@ -191,6 +204,7 @@ function begin(e) {
   if (mode !== 'model') { lookAt(p); drag = { move: (_, q) => lookAt(q) }; return; }
   if (tool === 'sel') return pickAt(p, m, e);
   if (tool === 'rot') return placeRot(m);
+  if (tool === 'xf') return startXf(m);
   const o = prim(); if (!o) return toast('Escolha uma peça primeiro (toque nela ou na lista).');
   if (tool === 'mesh') return meshTool(o, p, m, e);
   if (tool === 'brush') return startBrush(e, m);
@@ -251,6 +265,30 @@ function startBrush(e, m0) {
   }, end: () => { changed(); syncKeys(); } });
 }
 
+// ---------- transformar várias peças de uma vez (forma de repouso) ----------
+// Em repouso todo deformador é "identidade", então o espaço de cada peça é o próprio espaço do modelo.
+function xfSet() { const out = new Set(), walk = (id) => { if (out.has(id)) return; const o = obj(id); if (!o) return; out.add(id); if (!isMesh(o)) for (const c of childrenOf(M, id)) walk(c.id); }; sel.forEach(walk); return [...out].map(obj); }
+function xfCenter(objs) { const e0 = restEval(); let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (const o of objs) { const h = isMesh(o) ? e0.drawList.find((d) => d.mesh.id === o.id)?.pts : e0.handles(o.id); if (!h) continue; for (let i = 0; i < h.length; i += 2) { x0 = Math.min(x0, h[i]); x1 = Math.max(x1, h[i]); y0 = Math.min(y0, h[i + 1]); y1 = Math.max(y1, h[i + 1]); } } return [(x0 + x1) / 2, (y0 + y1) / 2]; }
+// fn(x, y) -> [x, y] para pontos; vec(dx, dy) -> [dx, dy] para as diferenças guardadas nas chaves
+function xfApply(objs, fn, vec) {
+  for (const o of objs) {
+    if (isMesh(o)) { for (let i = 0; i < o.verts.length; i += 2) [o.verts[i], o.verts[i + 1]] = fn(o.verts[i], o.verts[i + 1]); for (const k of Object.values(o.keys)) for (const f of k.forms) for (let i = 0; i < f.d.length; i += 2) [f.d[i], f.d[i + 1]] = vec(f.d[i], f.d[i + 1]); }
+    else if (o.type === 'warp') { const [ax, ay] = fn(o.rect.x, o.rect.y), [bx, by] = fn(o.rect.x + o.rect.w, o.rect.y + o.rect.h), [cx, cy] = [(ax + bx) / 2, (ay + by) / 2], [w, h] = vec(o.rect.w, o.rect.h).map(Math.abs); const sw = Math.hypot(...vec(o.rect.w, 0)) / o.rect.w || 1; o.rect = { x: cx - (o.rect.w * sw) / 2, y: cy - (o.rect.h * sw) / 2, w: o.rect.w * sw, h: o.rect.h * sw }; void w; void h; for (const k of Object.values(o.keys)) for (const f of k.forms) for (let i = 0; i < f.d.length; i += 2) [f.d[i], f.d[i + 1]] = [f.d[i] * sw, f.d[i + 1] * sw]; }
+    else { [o.x, o.y] = fn(o.x, o.y); for (const k of Object.values(o.keys)) for (const f of k.forms) [f.x, f.y] = vec(f.x, f.y); }
+  }
+  rebuild(); changed();
+}
+function startXf(m0) {
+  const objs = xfSet(); if (!objs.length) return toast('Escolha as peças (toque nelas com Várias ligado, ou na lista).');
+  snap(); let lastM = m0;
+  drag = { move: (_, p) => { const m = toM(p), dx = m[0] - lastM[0], dy = m[1] - lastM[1]; lastM = m; xfApply(objs, (x, y) => [x + dx, y + dy], (x, y) => [x, y]); } };
+}
+function xfTurn(deg, k = 1) {
+  const objs = xfSet(); if (!objs.length) return toast('Escolha as peças primeiro.'); snap();
+  const [cx, cy] = xfCenter(objs), a = (deg * Math.PI) / 180, c = Math.cos(a) * k, s = Math.sin(a) * k;
+  xfApply(objs, (x, y) => [cx + (x - cx) * c - (y - cy) * s, cy + (x - cx) * s + (y - cy) * c], (x, y) => [x * c - y * s, x * s + y * c]);
+}
+
 // ---------- editar malha (forma de repouso; a textura acompanha) ----------
 function meshTool(o, p, m, e) {
   if (!isMesh(o)) return toast('Editar malha funciona só em peças com imagem.');
@@ -308,7 +346,7 @@ function removeObj(o) {
 }
 
 // ---------- interface ----------
-function ui() { syncTop(); tools(); left(); right(); opts(); $('#ed').classList.toggle('noleft', mode !== 'model'); }
+function ui() { stamp++; syncTop(); tools(); left(); right(); opts(); $('#ed').classList.toggle('noleft', mode !== 'model'); }
 function syncTop() {
   if (!M) return; const modeBtn = (k, t) => el('button', { pressed: mode === k, onclick: () => setMode(k) }, t);
   $('#top').replaceChildren(el('button', { onclick: closeModel }, icon('left'), 'Personagens'),
@@ -325,7 +363,7 @@ function setMode(k) {
   if (k !== 'test') { cam.stopCamera(); stopVoice(); }
   $('#area').className = mode === 'test' ? bg : ''; ui();
 }
-const TOOLS = [['sel', 'move', 'Escolher', 'V'], ['pts', 'pts', 'Pontos', 'A'], ['brush', 'brush', 'Deformar', 'B'], ['mesh', 'mesh', 'Malha', 'M'], ['rot', 'bone', 'Rotação', 'R'], ['pan', 'hand', 'Mão', 'H']];
+const TOOLS = [['sel', 'move', 'Escolher', 'V'], ['xf', 'fit', 'Transformar', 'T'], ['pts', 'pts', 'Pontos', 'A'], ['brush', 'brush', 'Deformar', 'B'], ['mesh', 'mesh', 'Malha', 'M'], ['rot', 'bone', 'Rotação', 'R'], ['pan', 'hand', 'Mão', 'H']];
 function tools() {
   const t = $('#tools'); if (mode !== 'model') { t.hidden = true; return; } t.hidden = false;
   t.replaceChildren(...TOOLS.map(([k, ic, n, key]) => el('button', { pressed: tool === k, label: `${n} (${key})`, onclick: () => { tool = k; vsel.clear(); ui(); } }, icon(ic), n)), el('hr'),
@@ -346,9 +384,10 @@ function toolOpts(o) {
   if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), ak);
   else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover ponto'], ['del', 'Tirar ponto']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'));
   else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), ak);
+  else if (tool === 'xf') o.replaceChildren(ms, el('button', { onclick: () => xfTurn(-10) }, '↺ 10°'), el('button', { onclick: () => xfTurn(10) }, '↻ 10°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Arraste para mover'));
   else if (tool === 'rot') o.replaceChildren(el('span', { css: 'font-size:13.5px;font-weight:700' }, 'Toque onde fica o pivô (a junta) das peças escolhidas.'));
   else o.replaceChildren(ms, el('button', { onclick: () => { sel = M.meshes.map((x) => x.id); ui(); } }, 'Todas as peças'), el('button', { onclick: () => { sel = []; ui(); } }, 'Nenhuma'));
-  hint(tool === 'mesh' ? 'Editar malha: mostra a forma de repouso. Os pontos levam a imagem junto.' : ['pts', 'brush'].includes(tool) ? where : '');
+  hint(tool === 'xf' ? 'Transformar: move, gira e muda o tamanho das peças escolhidas (e do que estiver dentro delas), na forma de repouso.' : tool === 'mesh' ? 'Editar malha: mostra a forma de repouso. Os pontos levam a imagem junto.' : ['pts', 'brush'].includes(tool) ? where : '');
 }
 
 // árvore de peças
@@ -364,7 +403,7 @@ function left() {
     return [row, ...(closedTree.has(o.id) ? [] : kids.flatMap((k) => node(k, depth + 1)))];
   };
   const roots = [...M.deformers.filter((d) => !d.parent), ...M.meshes.filter((x) => !x.parent).sort((a, b) => b.z - a.z)];
-  L.replaceChildren(el('h3', {}, `Peças (${M.meshes.length})`, el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); left(); } }, 'Várias')), ...roots.flatMap((o) => node(o, 0)));
+  L.replaceChildren(el('h3', {}, `Peças (${M.meshes.length})`, el('span', { className: 'row', css: 'gap:4px' }, el('button', { label: 'Trazer mais arte (PSD, PNG...)', onclick: () => { addArt = true; $('#f-art').click(); } }, icon('plus'), 'Arte'), el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); left(); } }, 'Várias'))), ...roots.flatMap((o) => node(o, 0)));
 }
 
 // painel da direita
@@ -419,7 +458,7 @@ async function remeshSel(k) {
 // parâmetros
 function paramsBlock() {
   const o = prim(), groups = new Map(); for (const p of M.params) { if (p.exp && !(editExp && p.id === editExp.param)) continue; const g = p.group || 'meus'; if (!groups.has(g)) groups.set(g, []); groups.get(g).push(p); }
-  return [el('h3', {}, 'Parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { for (const p of M.params) values[p.id] = p.def; active = null; right(); opts(); } }, 'Zerar'), el('button', { onclick: () => editParam() }, icon('plus'), 'Novo'))),
+  return [el('h3', {}, 'Parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { for (const p of M.params) values[p.id] = p.def; active = null; right(); opts(); } }, 'Zerar'), el('button', { onclick: keywordsDialog }, 'Palavras'), el('button', { onclick: () => newParamDialog() }, icon('plus'), 'Novo'))),
     !o && el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, 'Escolha uma peça para ver e criar as chaves dela.'),
     ...[...groups].map(([g, l]) => { const d = el('details', { className: 'pg', open: openGroups.has(g) || l.some((p) => p.id === active), ontoggle: () => (d.open ? openGroups.add(g) : openGroups.delete(g)) }, el('summary', {}, g), ...l.map((p) => paramRow(p, o))); return d; })];
 }
@@ -443,6 +482,58 @@ function toggleKey(p) {
   active = p.id; right(); left(); opts(); changed(); toast(has ? 'Chave apagada.' : 'Chave criada. Agora arraste os pontos para dar a forma.');
 }
 function syncKeys() { if (mode === 'model') { right(); left(); } }
+// Novo parâmetro com reconhecimento do objeto pelo nome e palavras-chave (keywords.js).
+async function newParamDialog() {
+  const d = { id: '', name: '', words: '', min: -1, max: 1, def: 0, group: 'objetos', auto: true, motion: 'balanco', prof: '', together: true }, chosen = new Set(); let all = false, typed = false;
+  const list = el('div', { css: 'max-height:32dvh;overflow:auto;margin-top:6px;border:2px solid #dfe5e9;border-radius:12px;padding:4px 8px' }), info = el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:6px' });
+  const profSel = el('select', { onchange: (e) => { d.prof = e.target.value; } }), profs = K.profiles(), joinRow = el('div', { className: 'row', css: 'margin-top:6px' });
+  profSel.append(el('option', { value: '' }, 'Sem física'), ...profs.map((q) => el('option', { value: q.id }, q.name)));
+  const refresh = () => {
+    const extra = d.words.split(',').map((w) => w.trim()).filter(Boolean), found = d.auto && (d.name || extra.length) ? K.findObjects(M, d.name, extra) : [], types = K.typesOf(d.name + ' ' + extra.join(' '));
+    if (!typed && d.name) d.id = 'Param' + K.fold(d.name).replace(/[^a-z0-9]+/g, ' ').trim().split(' ').map((w) => w[0]?.toUpperCase() + w.slice(1)).join('');
+    idIn.value = d.id;
+    if (types[0]?.phys && !d.profTouched) { d.prof = 'tipo:' + types[0].id; profSel.value = d.prof; }
+    if (found.length === 1 && found[0].score === 2 && !chosen.size) chosen.add(found[0].mesh.id);
+    info.textContent = types.length ? 'Reconhecido como: ' + types.map((k) => k.name).join(', ') + '.' : d.name ? 'Nenhum tipo conhecido: escolha as peças na lista (associação manual).' : '';
+    const rows = all ? M.meshes.map((mesh) => ({ mesh, why: '' })) : found;
+    list.replaceChildren(...(rows.length ? rows.map(({ mesh, why }) => el('label', { css: 'display:flex;gap:8px;align-items:center;padding:4px 0;font-weight:700;font-size:14px' }, el('input', { type: 'checkbox', checked: chosen.has(mesh.id), onchange: (e) => { e.target.checked ? chosen.add(mesh.id) : chosen.delete(mesh.id); joinUI(); } }), mesh.name, el('span', { className: 'soft', css: 'font-weight:500;font-size:12px' }, [why, K.sideOf(M, mesh)].filter(Boolean).join(' · ')))) : [el('p', { className: 'soft', css: 'font-size:13px;padding:6px 0' }, d.name ? 'Nenhuma peça com esse nome ou tipo.' : 'Digite o nome do objeto.')]),
+      el('button', { css: 'margin:6px 0;min-height:34px;font-size:13px', onclick: () => { all = !all; refresh(); } }, all ? 'Só as reconhecidas' : 'Mostrar todas as peças'));
+    joinUI();
+  };
+  const joinUI = () => joinRow.replaceChildren(...(chosen.size > 1 ? [['true', 'Um parâmetro para todas juntas'], ['false', 'Um parâmetro para cada peça']].map(([v, t]) => el('button', { pressed: String(d.together) === v, onclick: () => { d.together = v === 'true'; joinUI(); } }, t)) : []));
+  const idIn = el('input', { type: 'text', value: '', placeholder: 'PARAM_LACO', oninput: (e) => { d.id = e.target.value; typed = true; } });
+  const r = await ask('Novo parâmetro', (c) => [
+    field('Nome (o objeto que ele controla)', el('input', { type: 'text', placeholder: 'Ex.: Laço, Capa, Brinco, Pingente de Lua', oninput: (e) => { d.name = e.target.value; refresh(); } })),
+    field('ID (para exportar)', idIn), field('Palavras-chave extras (separe por vírgula)', el('input', { type: 'text', placeholder: 'Ex.: lua, pendant', oninput: (e) => { d.words = e.target.value; refresh(); } })),
+    el('label', { css: 'display:flex;gap:8px;align-items:center;margin-top:12px;font-weight:800;font-size:14px' }, el('input', { type: 'checkbox', checked: true, onchange: (e) => { d.auto = e.target.checked; refresh(); } }), 'Reconhecer as peças pelo nome'), info, list, joinRow,
+    field('Movimento', select([['nenhum', 'Nenhum: eu crio as chaves à mão'], ...Object.entries(MOTIONS)], d.motion, (v) => { d.motion = v; })),
+    field('Física', (profSel.onchange = (e) => { d.prof = e.target.value; d.profTouched = true; }, profSel)),
+    el('details', {}, el('summary', { css: 'font-weight:800;font-size:13px;margin-top:10px' }, 'Faixa de valores'), el('div', { css: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' }, ...[['min', 'Mínimo'], ['def', 'Padrão'], ['max', 'Máximo']].map(([k, t]) => field(t, el('input', { type: 'number', step: 'any', value: d[k], oninput: (e) => { d[k] = +e.target.value; } }))))),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c('ok') }, 'Criar'), el('button', { onclick: () => c() }, 'Cancelar'))]);
+  if (r !== 'ok') return;
+  d.id = String(d.id || '').replace(/[^\w]/g, ''); d.name = d.name.trim();
+  if (!d.name || !d.id) return toast('Dê um nome ao parâmetro.');
+  if (M.params.some((x) => x.id === d.id)) return toast('Já existe um parâmetro com o ID ' + d.id + '.');
+  if (!(d.min < d.max) || d.def < d.min || d.def > d.max) return toast('Os números precisam ficar: mínimo ≤ padrão ≤ máximo.');
+  const meshes = [...chosen].map(obj).filter(isMesh), phys = profs.find((q) => q.id === d.prof)?.phys || null, kw = d.words.split(',').map((w) => w.trim()).filter(Boolean), type = K.typeOf(d.name)?.id || null;
+  snap();
+  try {
+    if (!meshes.length || d.motion === 'nenhum') { M.params.push({ ...newParam(d.id, d.name, d.min, d.max, d.def, 'objetos'), objects: meshes.map((x) => x.id), keywords: kw, type }); if (phys && meshes.length) toast('A física precisa de um movimento: escolha Balançar ou Girar.'); }
+    else if (d.together || meshes.length === 1) rigObject(M, { id: d.id, name: d.name, meshes, motion: d.motion, phys, keywords: kw, type });
+    else meshes.forEach((x, i) => rigObject(M, { id: d.id + '_' + (i + 1), name: d.name + ' (' + K.sideOf(M, x) + ')', meshes: [x], motion: d.motion, phys, keywords: kw, type }));
+  } catch (e) { undo(); return toast(e.message, 6000); }
+  for (const q of M.params) values[q.id] ??= q.def; active = M.params.find((q) => q.id === d.id || q.id === d.id + '_1')?.id || null; openGroups.add('objetos'); rebuild(); rt.phys.reset(); ui(); changed();
+  toast(meshes.length ? 'Pronto. Mova o controle para testar; em Física ou Testar, mexa a cabeça para ver o balanço.' : 'Parâmetro criado.', 6000);
+}
+async function keywordsDialog() {
+  let lib = K.library(); const box = el('div', { css: 'max-height:52dvh;overflow:auto;margin-top:8px' });
+  const draw = () => { lib = K.library(); const groups = [...new Set(lib.map((k) => k.group))]; box.replaceChildren(...groups.map((g) => el('div', {}, el('h3', { css: 'font-size:14px;margin:12px 0 4px' }, g), ...lib.filter((k) => k.group === g).map((k) => el('div', { className: 'setrow', css: 'grid-template-columns:110px 1fr 34px' }, el('b', { css: 'font-size:13px' }, k.name), el('input', { type: 'text', value: k.words.join(', '), onchange: (e) => { K.putType({ ...k, words: e.target.value.split(',').map((w) => w.trim()).filter(Boolean) }); } }), el('button', { label: 'Apagar tipo', onclick: () => { K.deleteType(k.id); draw(); } }, '×')))))); };
+  draw();
+  const add = async () => { const n = prompt('Nome do novo tipo de objeto (ex.: Pingente de Lua)'); if (!n?.trim()) return; const w = prompt('Palavras-chave, separadas por vírgula', n.trim().toLowerCase()) || ''; const ph = confirm('Este objeto balança (tem física)?'); K.putType({ name: n.trim(), group: 'Meus', words: [n.trim(), ...w.split(',').map((x) => x.trim())].filter(Boolean), phys: ph ? { chain: 2, len: 40, mobility: 0.96, delay: 0.85, accel: 1.4, gravity: 1, swing: 0.8 } : undefined }); draw(); };
+  const imp = el('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: async (e) => { const f = e.target.files[0]; if (!f) return; try { toast(K.importLibrary(await f.text()) + ' tipos importados.'); draw(); } catch (er) { toast(er.message); } } });
+  await ask('Palavras-chave dos objetos', (c) => [el('p', { className: 'soft', css: 'margin-top:6px;font-size:13.5px' }, 'O app reconhece o que cada camada ou parâmetro controla por estas palavras, em português e inglês. Use uma delas no nome da camada (ex.: "laço esquerdo", "cape") e o rig automático e o Novo parâmetro acham a peça sozinhos. Você sempre confirma antes de algo se mexer.'), box, imp,
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: add }, icon('plus'), 'Novo tipo'), el('button', { onclick: () => deliver(K.exportLibrary(), 'palavras-chave.json') }, 'Exportar'), el('button', { onclick: () => imp.click() }, 'Importar'), el('button', { onclick: async () => { if (await confirmBox('Voltar ao original?', 'Suas palavras e tipos novos serão apagados.', 'Voltar')) { K.resetLibrary(); draw(); } } }, 'Original'), el('button', { onclick: () => c() }, 'Fechar'))]);
+}
 async function editParam(p) {
   const d = p ? { ...p } : { id: 'ParamMeu' + (M.params.length + 1), name: 'Meu parâmetro', min: -1, max: 1, def: 0, group: 'meus' };
   const r = await ask(p ? 'Parâmetro' : 'Novo parâmetro', (c) => {
@@ -516,6 +607,7 @@ function seqBlock() {
 function physPanel() {
   const ins = [['x', 'Movimento'], ['angle', 'Inclinação']];
   return [el('h3', {}, 'Física', select([['', '+ Grupo…'], ...Object.entries(PHYS_PRESETS).map(([k, p]) => [k, p.name])], '', (k) => { if (!k) return; snap(); addPhysics(M, k); rebuild(); rt.phys.reset(); right(); changed(); })),
+    el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Para dar física a um objeto (laço, capa, brinco...), crie um parâmetro para ele em Modelar → Parâmetros → Novo. Cada objeto pode ter a física dele.'),
     el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Passe a caneta sobre a tela (ou arraste) para mexer a cabeça e ver o balanço. A saída de cada grupo é um parâmetro: ele precisa ter chaves nas peças (o rig automático já faz isso no cabelo).'),
     el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { pressed: M.auto.physics !== false, onclick: () => { M.auto.physics = M.auto.physics === false; right(); changed(); } }, 'Física ligada'), el('button', { onclick: () => rt.phys.reset() }, 'Recomeçar')),
     ...M.physics.map((ph) => el('div', { className: 'box' },
@@ -527,7 +619,7 @@ function physPanel() {
       ...ph.inputs.map((i, k) => el('div', { className: 'setrow' }, select(paramOpts(), i.param, (v) => { i.param = v; changed(); }), el('input', { type: 'number', step: 0.1, value: i.w, label: 'Peso', onchange: (e) => { i.w = +e.target.value; changed(); } }), select(ins, i.kind, (v) => { i.kind = v; changed(); }), el('button', { onclick: () => { ph.inputs.splice(k, 1); right(); changed(); } }, '×'))),
       el('h3', {}, 'Saídas', el('button', { onclick: () => { ph.outputs.push({ param: M.params[0].id, w: 1, seg: ph.chain, scale: 1 }); right(); changed(); } }, '+')),
       ...ph.outputs.map((o, k) => el('div', { className: 'setrow' }, select(paramOpts(), o.param, (v) => { o.param = v; changed(); }), el('input', { type: 'number', step: 0.1, value: o.scale ?? 1, label: 'Escala', onchange: (e) => { o.scale = +e.target.value; changed(); } }), el('input', { type: 'number', min: 1, max: 6, value: o.seg, label: 'Elo', onchange: (e) => { o.seg = +e.target.value; changed(); } }), el('button', { onclick: () => { ph.outputs.splice(k, 1); right(); changed(); } }, '×'))),
-      el('div', { className: 'row', css: 'margin-top:10px' }, el('button', { className: 'danger', onclick: () => { snap(); M.physics = M.physics.filter((x) => x !== ph); rt.phys.reset(); right(); changed(); } }, icon('trash'), 'Apagar grupo'))))];
+      el('div', { className: 'row', css: 'margin-top:10px' }, select([['', 'Usar perfil…'], ...K.profiles().map((q) => [q.id, q.name])], '', (id) => { const q = K.profiles().find((x) => x.id === id); if (!q) return; snap(); const f = q.phys; Object.assign(ph, { chain: f.chain, len: f.len, mobility: f.mobility, delay: f.delay, accel: f.accel, gravity: f.gravity }); if (f.swing != null) for (const o of ph.outputs) o.scale = f.swing; rt.phys.reset(); right(); changed(); }), el('button', { onclick: () => { const n = prompt('Nome do perfil (fica salvo para outras personagens)', 'Física de ' + ph.name.toLowerCase()); if (n) { K.saveProfile(n, { chain: ph.chain, len: ph.len, mobility: ph.mobility, delay: ph.delay, accel: ph.accel, gravity: ph.gravity, swing: ph.outputs[0]?.scale ?? 1 }); toast('Perfil salvo.'); } } }, 'Salvar perfil'), el('button', { className: 'danger', onclick: () => { snap(); M.physics = M.physics.filter((x) => x !== ph); rt.phys.reset(); right(); changed(); } }, icon('trash'), 'Apagar grupo'))))];
 }
 
 // ---------- testar: câmera, voz e áudio ----------
