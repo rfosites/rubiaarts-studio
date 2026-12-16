@@ -91,7 +91,10 @@ export async function fromPsd(file, onStep = () => {}) {
 // Várias imagens (PNG com transparência): cada uma vira uma peça, empilhadas na ordem escolhida.
 export async function fromImages(files, onStep = () => {}) {
   const bmps = [];
-  for (const f of files) { try { bmps.push([f.name.replace(/\.[^.]+$/, ''), await createImageBitmap(f)]); } catch { throw new Error('Não consegui abrir ' + f.name + '.'); } }
+  for (const f of files) {
+    if (/\.(ipv|clip|kra|procreate)$/i.test(f.name)) throw new Error(`O arquivo ${f.name} é do formato próprio do programa, que é fechado. Lá, exporte como PSD (com camadas) ou PNG e abra aqui.`);
+    try { bmps.push([f.name.replace(/\.[^.]+$/, ''), await bitmapOf(f)]); } catch { throw new Error('Não consegui abrir ' + f.name + '.'); }
+  }
   if (!bmps.length) throw new Error('Nenhuma imagem.');
   const W = Math.max(...bmps.map((b) => b[1].width)), H = Math.max(...bmps.map((b) => b[1].height)), k = Math.min(1, MAX_SIDE / Math.max(W, H));
   const m = newModel(bmps.length === 1 ? bmps[0][0] : 'Minha personagem', Math.round(W * k), Math.round(H * k)); m.type = 'rig';
@@ -102,6 +105,12 @@ export async function fromImages(files, onStep = () => {}) {
     const tr = trim(c); if (tr) await addLayer(m, name, tr.c, tr.x + (m.w - c.width) / 2, tr.y + (m.h - c.height) / 2, { z: (z += 10) }, media);
   }
   return { m, media };
+}
+
+// SVG não vira ImageBitmap direto em todo navegador: passa por uma <img>.
+async function bitmapOf(f) {
+  if (!/svg/i.test(f.type) && !/\.svg$/i.test(f.name)) return createImageBitmap(f);
+  const url = URL.createObjectURL(f), img = new Image(); img.src = url; await img.decode(); const w = img.naturalWidth || 1000, h = img.naturalHeight || 1000, c = canvasOf(w, h); c.getContext('2d').drawImage(img, 0, 0, w, h); URL.revokeObjectURL(url); return createImageBitmap(c);
 }
 
 // Desenho feito no app Arte: cada camada vira uma peça.

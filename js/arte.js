@@ -1,6 +1,6 @@
 // Arte: desenho com camadas e animação quadro a quadro.
 import { perf } from './perf.js';
-import { db, persistStorage } from './db.js';
+import { db, persistStorage, uid } from './db.js';
 import { Doc, BRUSHES, BLENDS, newWork, newLayer, deleteWork, mk, sizeError, resizeWork } from './engine.js';
 import { $, el, icon, toast, ask, confirmBox, deliver, slug, store, artDay, offline, dims } from './ui.js';
 
@@ -220,15 +220,53 @@ function timeline() {
   t.replaceChildren(el('div', { className: 'row' }, el('button', { id: 'b-play', className: 'primary', onclick: () => (playing ? stop() : play()) }, icon('play'), 'Assistir'), b('left', 'Quadro anterior', () => go(doc.frame - 1)), b('right', 'Próximo quadro', () => go(doc.frame + 1)), b('plus', 'Novo quadro', () => addFrame(false), 'Novo'), b('copy', 'Duplicar quadro', () => addFrame(true), 'Duplicar'), b('trash', 'Apagar quadro', delFrame),
     el('button', { onclick: () => hold(-1), label: 'Segurar menos' }, '−'), el('b', { id: 'f-hold' }), el('button', { onclick: () => hold(1), label: 'Segurar mais' }, '+'), b('undo', 'Mover quadro para trás', () => shift(-1)), b('redo', 'Mover quadro para frente', () => shift(1)),
     el('button', { pressed: opt.onion, onclick: (e) => { opt.onion = (opt.onion + 1) % 4; keep(); e.currentTarget.setAttribute('aria-pressed', !!opt.onion); e.currentTarget.lastChild.textContent = opt.onion ? 'Papel vegetal ' + opt.onion : 'Papel vegetal'; onion().then(draw); } }, icon('onion'), opt.onion ? 'Papel vegetal ' + opt.onion : 'Papel vegetal'),
-    el('select', { css: 'width:auto;min-height:40px;padding:4px 8px', onchange: (e) => { work.fps = +e.target.value; frameInfo(); changed(); } }, FPS.map((n) => el('option', { value: n, selected: n === work.fps }, n + ' por segundo'))), el('span', { id: 'f-info', className: 'soft' })),
-  el('div', { id: 'frames' }, work.frames.map((f, i) => el('button', { className: 'fr' + (i === doc.frame ? ' on' : ''), onclick: () => go(i), label: 'Quadro ' + (i + 1) }, mk(8, 8), el('span', {}, i + 1 + (f.hold > 1 ? ' ×' + f.hold : '')))))); frameInfo();
+    el('select', { css: 'width:auto;min-height:40px;padding:4px 8px', onchange: (e) => { work.fps = +e.target.value; frameInfo(); changed(); } }, FPS.map((n) => el('option', { value: n, selected: n === work.fps }, n + ' por segundo'))), el('span', { id: 'f-info', className: 'soft' }), el('button', { onclick: addAudio }, icon('music'), 'Áudio')),
+  el('div', { id: 'tracks', className: 'row' }),
+  el('div', { id: 'frames' }, work.frames.map((f, i) => el('button', { className: 'fr' + (i === doc.frame ? ' on' : ''), onclick: () => go(i), label: 'Quadro ' + (i + 1) }, mk(8, 8), el('span', {}, i + 1 + (f.hold > 1 ? ' ×' + f.hold : '')))))); frameInfo(); tracksUI();
 }
+// ---------- trilhas de áudio da animação: várias faixas, volume, silenciar, atraso; tocam junto e vão para o vídeo ----------
+let actx = null, voices = [], waves = new Map();
+const AC = () => (actx ??= new AudioContext());
+async function addAudio() {
+  const i = el('input', { type: 'file', accept: 'audio/*,.mp3,.wav,.ogg,.flac,.m4a,.aac', multiple: true }); i.onchange = async () => {
+    for (const f of i.files) { try { await AC().decodeAudioData(await f.arrayBuffer()); } catch { toast('Não consegui abrir ' + f.name + '. Tente MP3, WAV, OGG, FLAC ou M4A.', 6000); continue; } const id = uid(); await db.put('media', { id, blob: f, name: f.name }); (work.audio ||= []).push({ id, name: f.name, at: 0, vol: 1, mute: false }); }
+    changed(); tracksUI();
+  }; i.click();
+}
+async function buffer(tr) { if (!waves.has(tr.id)) { const r = await db.get('media', tr.id); waves.set(tr.id, r ? await AC().decodeAudioData(await r.blob.arrayBuffer()).catch(() => null) : null); } return waves.get(tr.id); }
+const animMs = () => work.frames.reduce((a, f) => a + (1000 / work.fps) * f.hold, 0);
+async function tracksUI() {
+  const box = $('#tracks'); if (!box) return; const l = work.audio || []; box.hidden = !l.length; if (!l.length) return box.replaceChildren();
+  box.replaceChildren(...await Promise.all(l.map(async (tr) => {
+    const c = mk(240, 34), g = c.getContext('2d'), b = await buffer(tr); c.style.cssText = 'width:160px;height:24px;border-radius:6px;background:#edf3f6';
+    if (b) { const d = b.getChannelData(0), n = 240, k = Math.floor(d.length / n), spp = b.duration * 1000 / n; g.fillStyle = tr.mute ? '#aaa' : '#c81f42'; for (let x = 0; x < n; x++) { let m = 0; for (let j = x * k; j < (x + 1) * k; j += 8) m = Math.max(m, Math.abs(d[j])); g.fillRect(x, 17 - m * 15, 1, Math.max(1, m * 30)); } g.fillStyle = '#221d33'; const ms = animMs(); for (let t = 0; t < b.duration * 1000; t += ms) g.fillRect(t / spp, 0, 1, 34); }
+    const upd = () => { changed(); tracksUI(); };
+    return el('span', { className: 'row', css: 'gap:4px;border:2px solid #c9d3da;border-radius:10px;padding:2px 6px;flex:none' }, c, el('small', { css: 'max-width:110px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap' }, tr.name),
+      el('button', { label: 'Começar antes', onclick: () => { tr.at = Math.max(0, +(tr.at - 1 / work.fps).toFixed(3)); upd(); } }, '◂'), el('small', {}, `+${Math.round(tr.at * work.fps)}q`), el('button', { label: 'Começar depois (1 quadro)', onclick: () => { tr.at = +(tr.at + 1 / work.fps).toFixed(3); upd(); } }, '▸'),
+      el('input', { type: 'range', min: 0, max: 1.5, step: 0.05, value: tr.vol, label: 'Volume', css: 'width:70px', onchange: (e) => { tr.vol = +e.target.value; changed(); } }),
+      el('button', { pressed: tr.mute, label: 'Silenciar', onclick: () => { tr.mute = !tr.mute; upd(); } }, 'Mudo'), el('button', { label: 'Tirar', onclick: async () => { work.audio = work.audio.filter((x) => x !== tr); await db.del('media', tr.id); upd(); } }, '×'));
+  })));
+}
+async function startVoices() {
+  stopVoices(); const c = AC(); await c.resume(); const t0 = c.currentTime + 0.05, from = frameStart(doc.frame) / 1000;
+  for (const tr of work.audio || []) { if (tr.mute) continue; const b = await buffer(tr); if (!b) continue; const s = c.createBufferSource(), g = c.createGain(); g.gain.value = tr.vol; s.buffer = b; s.connect(g).connect(c.destination); const off = from - tr.at; if (off < b.duration) { s.start(t0 + Math.max(0, -off), Math.max(0, off)); voices.push(s); } }
+}
+function stopVoices() { for (const v of voices) try { v.stop(); } catch {} voices = []; }
+const frameStart = (i) => work.frames.slice(0, i).reduce((a, f) => a + (1000 / work.fps) * f.hold, 0);
+// Mistura as faixas num AudioBuffer só, do tamanho pedido (para o vídeo).
+async function mixAudio(seconds) {
+  const l = (work.audio || []).filter((t) => !t.mute); if (!l.length) return null; const rate = 48000, oc = new OfflineAudioContext(2, Math.max(1, Math.ceil(seconds * rate)), rate);
+  for (const tr of l) { const b = await buffer(tr); if (!b) continue; const s = oc.createBufferSource(), g = oc.createGain(); g.gain.value = tr.vol; s.buffer = b; s.connect(g).connect(oc.destination); s.start(tr.at); }
+  return oc.startRendering();
+}
+async function audioEnd() { let e = 0; for (const tr of work.audio || []) { if (tr.mute) continue; const b = await buffer(tr); if (b) e = Math.max(e, tr.at + b.duration); } return e; }
+
 async function play() {
   if (doc.float) drop(true); const imgs = []; $('#hint').hidden = false; for (let i = 0; i < work.frames.length; i++) { $('#hint').textContent = `Preparando ${i + 1}/${work.frames.length}`; imgs.push(await doc.render(i, { w: Math.min(doc.w, 960) })); doc.evict(); } $('#hint').hidden = true; await doc.ensure(doc.frame);
-  playing = { imgs, i: 0 }; $('#b-play').replaceChildren(icon('stop'), 'Parar'); let n = performance.now(); const p = playing;
-  const tick = (t) => { if (playing !== p) return; const ms = 1000 / work.fps * work.frames[p.i].hold; if (t - n >= ms) { n = t - n > ms * 3 ? t : n + ms; p.i = (p.i + 1) % imgs.length; draw(); } requestAnimationFrame(tick); }; requestAnimationFrame(tick); draw();
+  playing = { imgs, i: 0 }; $('#b-play').replaceChildren(icon('stop'), 'Parar'); doc.frame = 0; await startVoices(); let n = performance.now(); const p = playing;
+  const tick = (t) => { if (playing !== p) return; const ms = 1000 / work.fps * work.frames[p.i].hold; if (t - n >= ms) { n = t - n > ms * 3 ? t : n + ms; p.i = (p.i + 1) % imgs.length; if (!p.i && work.audio?.length) startVoices(); draw(); } requestAnimationFrame(tick); }; requestAnimationFrame(tick); draw();
 }
-function stop() { playing = null; const b = $('#b-play'); b?.replaceChildren(icon('play'), 'Assistir'); doc.refresh(); draw(); }
+function stop() { stopVoices(); playing = null; const b = $('#b-play'); b?.replaceChildren(icon('play'), 'Assistir'); doc.refresh(); draw(); }
 
 // ---------- cor ----------
 let hsv = [350, 0.8, 0.8];
@@ -318,8 +356,9 @@ async function exportMenu() {
 }
 async function filmFrames(frames) {
   const { canFilm, makeFilm } = await import('./film.js'); if (!canFilm()) throw new Error('Abra pelo Chrome atualizado para gerar vídeo.');
-  const c = mk(frames[0].canvas.width, Math.round(frames[0].canvas.height / 2) * 2), q = c.getContext('2d'), total = frames.reduce((a, f) => a + f.ms, 0), loops = Math.max(1, Math.ceil(3000 / total)); // repete até ter 3 segundos
-  return makeFilm({ canvas: c, seconds: total * loops / 1000, fps: work.fps % 15 ? 24 : 30, onProgress: (p) => { $('#hint').textContent = `Gerando o vídeo ${Math.round(p * 100)}%`; }, draw: (t) => { let k = (t * 1000 + 0.5) % total, i = 0; while (k >= frames[i].ms && i < frames.length - 1) k -= frames[i++].ms; q.drawImage(frames[i].canvas, 0, 0, c.width, c.height); } });
+  const c = mk(frames[0].canvas.width, Math.round(frames[0].canvas.height / 2) * 2), q = c.getContext('2d'), total = frames.reduce((a, f) => a + f.ms, 0), aEnd = await audioEnd(), seconds = aEnd ? Math.max(total / 1000, aEnd) : Math.max(1, Math.ceil(3000 / total)) * total / 1000; // com áudio: dura o áudio; sem áudio: repete até ter 3 segundos
+  const audio = aEnd ? await mixAudio(seconds) : null;
+  return makeFilm({ canvas: c, seconds, audio, fps: work.fps % 15 ? 24 : 30, onProgress: (p) => { $('#hint').textContent = `Gerando o vídeo ${Math.round(p * 100)}%`; }, draw: (t) => { let k = (t * 1000 + 0.5) % total, i = 0; while (k >= frames[i].ms && i < frames.length - 1) k -= frames[i++].ms; q.drawImage(frames[i].canvas, 0, 0, c.width, c.height); } });
 }
 async function toVtuber() {
   await doc.ensure(0); const layers = {}; for (const [i, L] of work.layers.entries()) { const c = L.slot && doc.peek(doc.key(0, i)); if (!c) continue; const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height); let any = false; for (let k = 3; k < data.length; k += 64) if (data[k]) { any = true; break; } if (any) layers[L.slot] = await new Promise((ok) => c.toBlob(ok, 'image/png')); }

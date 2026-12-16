@@ -127,12 +127,12 @@ function loop(t) {
   try {
     const t0 = performance.now(); let same = false;
     if (mode === 'model') { shown = tool === 'mesh' ? ev.defaults() : editExp ? withExp(values, editExp) : values; const key = stamp + '|' + tool + '|' + JSON.stringify(shown) + '|' + view.k + ',' + view.x + ',' + view.y + '|' + solo + sel.join(); same = !drag && key === lastKey && !needThumb; lastKey = key; if (!same) list = ev.run(shown); }
-    else { list = rt.frame(dt, { pose: mode === 'test' && cam.pose.present ? cam.pose : null, voice: mode === 'test' ? activeVoice() : null, base: mode === 'test' ? {} : mode === 'phys' ? values : {}, look: mode === 'expr' ? null : look, physics: mode !== 'expr' && M.auto.physics !== false, auto: mode === 'test' }); shown = rt.values; }
+    else { const mo = moPlay && sampleMotion(moPlay.m, (performance.now() - moPlay.t0) / 1000); if (moPlay && !mo) stopMotion(); list = rt.frame(dt, { pose: mode === 'test' && !mo && cam.pose.present ? cam.pose : null, voice: mode === 'test' && !mo ? activeVoice() : null, base: mo || (mode === 'phys' ? values : {}), look: mode === 'expr' ? null : look, physics: mode !== 'expr' && M.auto.physics !== false, auto: mode === 'test' }); shown = rt.values; }
     if (needThumb) { needThumb = false; const l = ev.run(ev.defaults()), W = gl.width, H = gl.height; R.draw(l, fit(M.w, M.h, W, H, 0.02)); const c = document.createElement('canvas'); c.width = c.height = 240; const k = Math.min(W, H); c.getContext('2d').drawImage(gl, (W - k) / 2, (H - k) / 2, k, k, 0, 0, 240, 240); M.thumb = c.toDataURL('image/webp', 0.8); if (mode === 'model') list = ev.run(shown); }
     const only = solo && mode === 'model' && sel.length ? soloSet() : null;
     if (!same) R.draw(list, [view.k * DPR, 0, 0, view.k * DPR, view.x * DPR, view.y * DPR], { only, dim: 0.25 });
     perf.frame(performance.now() - t0, same);
-    overlay(); if (mode === 'test') meters();
+    overlay(); if (mode === 'test') meters(); if (moRec) recFrame();
   } catch (e) { console.error(e); }
 }
 requestAnimationFrame(loop);
@@ -636,7 +636,7 @@ function stopVoice() { if (mic) { mic.stream.getTracks().forEach((t) => t.stop()
 async function loadAudio(f) {
   try {
     const buf = await ctxA().decodeAudioData(await f.arrayBuffer()), a = new Audio(URL.createObjectURL(f)), an = ctxA().createAnalyser(), src = ctxA().createMediaElementSource(a); src.connect(an); an.connect(ctxA().destination);
-    if (file) URL.revokeObjectURL(file.el.src); file = { el: a, reader: new VoiceReader(an), name: f.name, peaks: peaks(buf, 400) }; a.onended = () => right(); right();
+    if (file) URL.revokeObjectURL(file.el.src); file = { el: a, reader: new VoiceReader(an), name: f.name, blob: f, peaks: peaks(buf, 400) }; a.onended = () => right(); right();
   } catch (e) { console.error(e); toast('Não consegui abrir este áudio. Tente MP3, WAV, OGG, FLAC ou M4A.', 6000); }
 }
 function peaks(buf, n) { const d = buf.getChannelData(0), s = Math.floor(d.length / n), out = []; for (let i = 0; i < n; i++) { let m = 0; for (let j = i * s; j < (i + 1) * s; j++) m = Math.max(m, Math.abs(d[j])); out.push(m); } return out; }
@@ -666,6 +666,7 @@ function testPanel() {
     slider('Suavidade da boca', L.smooth ?? 0.5, 0, 1, 0.05, (v) => { L.smooth = v; }), slider('Atrasar a boca (ms)', L.delay || 0, 0, 400, 10, (v) => { L.delay = v; }, (v) => v + ' ms'),
     el('details', { css: 'margin-top:8px' }, el('summary', { css: 'font-weight:800;font-size:13px' }, 'Forma da boca em cada vogal'), ...'AIUEO'.split('').map((s) => { const vs = (L.vis ||= {}); vs[s] ??= { open: 0.5, form: 0 }; return el('div', { className: 'setrow', css: 'grid-template-columns:30px 1fr 1fr' }, el('b', {}, s), el('input', { type: 'number', step: 0.05, value: vs[s].open, label: 'Abertura', onchange: (e) => { vs[s].open = +e.target.value; changed(); } }), el('input', { type: 'number', step: 0.05, value: vs[s].form, label: 'Forma', onchange: (e) => { vs[s].form = +e.target.value; changed(); } })); }),
       el('p', { className: 'soft', css: 'font-size:12px' }, 'Abertura 0 a 1; forma -1 (triste, fechada) a 1 (sorriso, larga). A vogal é estimada pelo som: serve para a boca, não é reconhecimento de fala.')),
+    ...motionsBlock(),
     el('h3', {}, 'Movimento automático'), el('div', { className: 'row' }, ...[['blink', 'Piscar'], ['breath', 'Respirar'], ['physics', 'Física']].map(([k, t]) => el('button', { pressed: M.auto[k] !== false, onclick: () => { M.auto[k] = M.auto[k] === false; right(); changed(); } }, t))),
     M.expressions.length ? [el('h3', {}, 'Expressões'), el('div', { className: 'exps' }, M.expressions.map((x) => el('button', { pressed: rt.expr.active(x), onclick: () => { trigger(x); right(); } }, el('span', { className: 'ic' }, x.icon), x.name, x.key ? el('small', {}, x.key.toUpperCase()) : null)))] : null,
     el('h3', {}, 'Fundo'), el('div', { className: 'row' }, ...[['grid', 'Xadrez'], ['green', 'Verde'], ['blue', 'Azul'], ['white', 'Branco']].map(([k, t]) => el('button', { pressed: bg === k, onclick: () => { bg = k; $('#area').className = k; right(); } }, t))),
@@ -677,13 +678,62 @@ function testPanel() {
     el('div', { className: 'row', css: 'margin-top:16px' }, el('button', { className: 'primary', onclick: useInStudio }, icon('face'), 'Usar no Estúdio VTuber'))];
 }
 
+// ---------- movimentos: gravar o que a personagem faz, tocar de novo e exportar ----------
+let moRec = null, moPlay = null, moAudio = null;
+function recFrame() { const t = (performance.now() - moRec.t0) / 1000; if (t - (moRec.last ?? -1) < 1 / 30) return; moRec.last = t; for (const p of M.params) { const v = rt.values[p.id] ?? p.def; (moRec.tracks[p.id] ||= []).push([+t.toFixed(3), +v.toFixed(4)]); } }
+async function toggleRec() {
+  if (moRec) {
+    const r = moRec; moRec = null; const dur = (performance.now() - r.t0) / 1000; if (file) file.el.pause();
+    if (dur < 0.3) { right(); return toast('Gravação curta demais.'); }
+    for (const [id, l] of Object.entries(r.tracks)) if (l.every(([, v]) => Math.abs(v - l[0][1]) < 1e-3) && Math.abs(l[0][1] - (P(id)?.def ?? 0)) < 1e-3) delete r.tracks[id];
+    snap(); M.motions.push({ id: 'mo-' + uid(), name: 'Movimento ' + (M.motions.length + 1), dur: +dur.toFixed(3), fps: 30, tracks: r.tracks, sound: r.sound || null }); right(); changed(); return toast('Movimento gravado.');
+  }
+  let sound = null; if (file) { sound = 'rigsnd:' + uid(); await db.put('media', { id: sound, blob: file.blob, name: file.name }); file.el.currentTime = 0; ctxA().resume(); file.el.play(); }
+  moRec = { t0: performance.now(), tracks: {}, sound }; right(); toast('Gravando: mexa-se, fale, use expressões. Toque em Parar.', 4000);
+}
+function sampleMotion(m, t) {
+  if (t > m.dur) return null; const v = {};
+  for (const [id, l] of Object.entries(m.tracks)) { let i = 0; while (i < l.length - 1 && l[i + 1][0] <= t) i++; const a = l[i], b = l[i + 1]; v[id] = b ? a[1] + (b[1] - a[1]) * ((t - a[0]) / (b[0] - a[0] || 1)) : a[1]; }
+  return v;
+}
+async function playMotion(m) { stopMotion(); rt.phys.reset(); moPlay = { m, t0: performance.now() }; if (m.sound) { const r = await db.get('media', m.sound); if (r) { moAudio = new Audio(URL.createObjectURL(r.blob)); moAudio.play().catch(() => {}); } } right(); }
+function stopMotion() { moPlay = null; if (moAudio) { moAudio.pause(); URL.revokeObjectURL(moAudio.src); moAudio = null; } right(); }
+// Formato .motion3.json do Live2D: curvas lineares por parâmetro (mesmos IDs).
+function motion3(m) {
+  const curves = Object.entries(m.tracks).map(([id, l]) => { const seg = [l[0][0], l[0][1]]; for (const [t, v] of l.slice(1)) seg.push(0, t, v); return { Target: 'Parameter', Id: id, Segments: seg }; });
+  const pts = Object.values(m.tracks).reduce((a, l) => a + l.length, 0);
+  return { Version: 3, Meta: { Duration: m.dur, Fps: m.fps, Loop: true, AreBeziersRestricted: true, CurveCount: curves.length, TotalSegmentCount: pts - curves.length, TotalPointCount: pts, UserDataCount: 0, TotalUserDataSize: 0 }, Curves: curves };
+}
+async function motionVideo(m, bgc) {
+  const { canFilm, makeFilm } = await import('../film.js'); if (!canFilm()) return toast('Abra pelo Chrome atualizado para gerar vídeo.');
+  const b = busy('Gerando o vídeo…');
+  try {
+    const H = 1080, W = Math.round((H * M.w) / M.h / 2) * 2, c = document.createElement('canvas'); c.width = W; c.height = H; const g = c.getContext('2d'), gc = document.createElement('canvas'); gc.width = W; gc.height = H;
+    const r = new RigRenderer(gc); for (const [id, bmp] of await S.loadTextures(M)) { r.setTexture(id, bmp); bmp.close(); }
+    const run = new RigRuntime(M); let audio = null;
+    if (m.sound) { const rec = await db.get('media', m.sound); if (rec) audio = await new OfflineAudioContext(2, 48000, 48000).decodeAudioData(await rec.blob.arrayBuffer()).catch(() => null); }
+    const fps = 30, k = Math.min(W / M.w, H / M.h);
+    const blob = await makeFilm({ canvas: c, seconds: m.dur, fps, audio, onProgress: (q) => b.say(`Gerando o vídeo ${Math.round(q * 100)}%`), draw: (t) => { const l = run.frame(1 / fps, { base: sampleMotion(m, Math.min(t, m.dur)) || {}, auto: false }); r.draw(l, [k, 0, 0, k, (W - M.w * k) / 2, (H - M.h * k) / 2]); g.fillStyle = bgc; g.fillRect(0, 0, W, H); g.drawImage(gc, 0, 0); } });
+    r.destroy(); b.done(); await deliver(blob, slug(M.name + ' ' + m.name) + '.mp4');
+  } catch (e) { console.error(e); b.done(); toast('Não consegui gerar o vídeo. ' + (e.message || ''), 6000); }
+}
+function motionsBlock() {
+  return [el('h3', {}, 'Movimentos', el('button', { className: moRec ? 'primary' : '', onclick: toggleRec }, moRec ? '■ Parar' : '● Gravar')),
+    el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Grava a câmera, a voz, as expressões e a física como um movimento. Se houver um áudio aberto, ele toca e fica junto.'),
+    ...M.motions.map((m) => el('div', { className: 'box', css: 'padding:8px' }, el('div', { className: 'row' }, el('input', { type: 'text', value: m.name, css: 'flex:1;min-width:120px', onchange: (e) => { m.name = e.target.value || m.name; changed(); } }), el('span', { className: 'soft', css: 'font-size:12px' }, m.dur.toFixed(1) + ' s' + (m.sound ? ' · com som' : ''))),
+      el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => (moPlay?.m === m ? stopMotion() : playMotion(m)) }, icon(moPlay?.m === m ? 'stop' : 'play'), moPlay?.m === m ? 'Parar' : 'Tocar'), el('button', { onclick: () => deliver(new Blob([JSON.stringify(motion3(m), null, 1)], { type: 'application/json' }), slug(m.name) + '.motion3.json') }, '.motion3.json'),
+        el('button', { onclick: () => motionVideo(m, { grid: '#ffffff', green: '#00ff00', blue: '#0047ff', white: '#ffffff' }[bg]) }, icon('film'), 'Vídeo'), el('button', { className: 'danger', label: 'Apagar', onclick: () => { snap(); M.motions = M.motions.filter((x) => x !== m); if (m.sound && !M.expressions.some((e) => e.sound === m.sound)) db.del('media', m.sound); right(); changed(); } }, icon('trash')))))];
+}
+
 // ---------- exportar ----------
 async function exportMenu() {
   const k = await ask('Exportar', (c) => [el('div', { css: 'display:grid;gap:8px;margin-top:12px' },
     el('button', { onclick: () => c('zip') }, 'Cópia do modelo (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Tudo: peças, malhas, chaves, expressões e física. Abre de novo aqui, em outro tablet.')),
+    el('button', { onclick: () => c('parts') }, 'Peças separadas (.zip de PNGs)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, sel.length ? 'Só as peças escolhidas' : 'Todas as peças, cada uma com o nome da camada')),
     el('button', { onclick: () => c('png') }, 'Imagem PNG sem fundo', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'A pose de agora, no tamanho original')),
     el('button', { onclick: () => c('cancel') }, 'Fechar')), el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:10px' }, 'O formato .moc3 do Live2D é fechado e não pode ser gerado por outros programas. As expressões saem em .exp3.json (no painel de cada uma), com os mesmos IDs de parâmetro.')]);
   if (k === 'zip') { await saveNow(); const b = busy('Montando o arquivo…'); try { const blob = await S.exportZip(M); b.done(); await deliver(blob, slug(M.name) + '.rig.zip'); } catch (e) { b.done(); toast(e.message, 6000); } }
+  if (k === 'parts') { const { zipSync } = await import('../../vendor/fflate.js'), files = {}, want = sel.length ? new Set(sel) : null; for (const x of M.meshes) { if (want && !want.has(x.id)) continue; const r = await db.get('media', S.texKey(M.id, x.tex)); if (r) { let n = slug(x.name) + '.png', i = 2; while (files[n]) n = slug(x.name) + '-' + i++ + '.png'; files[n] = new Uint8Array(await r.blob.arrayBuffer()); } } return deliver(new Blob([zipSync(files, { level: 0 })], { type: 'application/zip' }), slug(M.name) + '-pecas.zip'); }
   if (k === 'png') { const c = document.createElement('canvas'), k2 = Math.min(1, 4096 / Math.max(M.w, M.h)); c.width = M.w * k2; c.height = M.h * k2; const r = new RigRenderer(c); for (const [id, bmp] of await S.loadTextures(M)) { r.setTexture(id, bmp); bmp.close(); } r.draw(ev.run(shown), [k2, 0, 0, k2, 0, 0]); const blob = await new Promise((ok) => c.toBlob(ok, 'image/png')); r.destroy(); await deliver(blob, slug(M.name) + '.png'); }
 }
 async function useInStudio() { await saveNow(); settings.lastAvatar = M.id; saveSettings(); location.href = 'estudio.html'; }
