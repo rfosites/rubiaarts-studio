@@ -25,11 +25,20 @@ export function ask(title, build) {
   return new Promise((ok) => { const d = el('dialog'); let out = null; const close = (v = null) => { out = v; d.close(); }; d.append(el('h2', {}, title), ...[build(close)].flat().filter(Boolean)); d.onclose = () => { d.remove(); ok(out); }; document.body.append(d); d.showModal(); });
 }
 export const confirmBox = (title, text, yes = 'Apagar') => ask(title, (c) => [el('p', { css: 'margin-top:10px' }, text), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, yes), el('button', { onclick: () => c(false) }, 'Cancelar'))]);
-export function download(blob, name) { const a = el('a', { href: URL.createObjectURL(blob), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
+// App nativo (APK): salva pela ponte do Android em Downloads/Kemono Studio, em pedaços (vídeos grandes).
+export const isNative = () => !!window.KemonoNative;
+async function nativeSave(blob, name) {
+  try {
+    const N = window.KemonoNative, id = N.begin(name, blob.type || 'application/octet-stream'), step = 768 * 1024; if (!id) throw new Error('sem espaço');
+    for (let o = 0; o < blob.size; o += step) { const b = new Uint8Array(await blob.slice(o, o + step).arrayBuffer()); let t = ''; for (let i = 0; i < b.length; i += 0x8000) t += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); if (!N.append(id, btoa(t))) throw new Error('falha ao gravar'); }
+    const r = N.finish(id); toast(r.startsWith('ERRO') ? 'Não consegui salvar. ' + r : 'Salvo em ' + r, 4500);
+  } catch (e) { toast('Não consegui salvar: ' + e.message, 5000); }
+}
+export function download(blob, name) { if (isNative()) return nativeSave(blob, name); const a = el('a', { href: URL.createObjectURL(blob), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 60000); }
 export async function deliver(blob, name) { // oferece compartilhar ou baixar
   const file = new File([blob], name, { type: blob.type }), can = navigator.canShare?.({ files: [file] }); const url = URL.createObjectURL(blob), css = 'display:block;max-width:100%;max-height:50dvh;margin:14px auto 0;border-radius:10px;background:#c9d3da';
   await ask('Pronto!', (c) => [blob.type.startsWith('video') ? el('video', { src: url, controls: true, loop: true, css }) : blob.type.startsWith('image/') && !name.endsWith('.psd') ? el('img', { src: url, alt: '', css }) : el('p', { css: 'margin-top:10px' }, name),
-    el('div', { className: 'row' }, can && el('button', { className: 'primary', onclick: () => navigator.share({ files: [file] }).catch(() => {}) }, 'Compartilhar'), el('button', { className: can ? '' : 'primary', onclick: () => { download(blob, name); toast('Foi para a pasta Downloads.'); } }, 'Baixar'), el('button', { onclick: () => c() }, 'Fechar'))]);
+    el('div', { className: 'row' }, can && el('button', { className: 'primary', onclick: () => navigator.share({ files: [file] }).catch(() => {}) }, 'Compartilhar'), el('button', { className: can ? '' : 'primary', onclick: () => { download(blob, name); if (!isNative()) toast('Foi para a pasta Downloads.'); } }, 'Baixar'), el('button', { onclick: () => c() }, 'Fechar'))]);
   URL.revokeObjectURL(url);
 }
 export const slug = (s) => s.normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-zA-Z0-9]+/g, '-').replace(/^-|-$/g, '').toLowerCase() || 'arte';
@@ -39,4 +48,4 @@ export const day = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth()
 export const store = { get: (k, d) => { try { return JSON.parse(localStorage.getItem('ra-' + k)) ?? d; } catch { return d; } }, set: (k, v) => localStorage.setItem('ra-' + k, JSON.stringify(v)) };
 // Marca o dia de hoje como "dia de arte".
 export function artDay() { const d = store.get('days', []), t = day(); if (!d.includes(t)) store.set('days', [...d, t].slice(-400)); }
-export function offline() { if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js').catch((e) => console.warn(e)); }
+export function offline() { if ('serviceWorker' in navigator && isSecureContext && !window.KemonoNative) navigator.serviceWorker.register('sw.js').catch((e) => console.warn(e)); }
