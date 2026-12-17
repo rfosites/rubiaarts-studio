@@ -5,13 +5,15 @@ import { Doc, BRUSHES, BLENDS, newWork, newLayer, deleteWork, mk, sizeError, res
 import { EASE, MARKS, ASPECTS, CAM0, startOf, ticks, frameAt, rangeOf, camBox, camAt, camMoves, shoot, outSize, moveFrames, voice, heard } from './frames.js';
 import { ADJ0, RANGES, isFlat, curveLUT, adjust, region, grow as growSel, feather, combine, invert } from './cores.js';
 import { versionsMenu, autoVersion, duplicateWork } from './backup.js';
+import { openMedia, schedule } from './importar.js';
+import { panel } from './painel.js';
 import { isMine, loadBrushes, editBrush, shareBrushes, importBrushes, runKey, keysMenu, applyLayout, layoutMenu } from './ajustes.js';
 import { $, el, icon, toast, ask, confirmBox, deliver, slug, store, artDay, offline, dims } from './ui.js';
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const cv = $('#view'), ed = $('#ed');
 let g, doc = null, work = null, view = { s: 1, x: 0, y: 0, r: 0 }, raf = 0, playing = null, onionImg = [], openLayer = false;
-const opt = Object.assign({ tool: 'brush', brush: 'lapis', color: '#221d33', sizes: {}, opacity: 1, eraser: 40, shape: 'linha', stab: 0.35, mirror: false, grid: false, persp: false, onion: 1, finger: true, press: 1, fast: true, recent: ['#221d33', '#c81f42', '#5b9be0', '#ffd23f'] }, store.get('arte', {}));
+const opt = Object.assign({ tool: 'brush', brush: 'lapis', color: '#221d33', sizes: {}, opacity: 1, eraser: 40, shape: 'linha', stab: 0.35, mirror: false, grid: false, persp: false, onion: 1, finger: true, press: 1, tilt: 0.5, fast: true, recent: ['#221d33', '#c81f42', '#5b9be0', '#ffd23f'] }, store.get('arte', {}));
 const keep = () => store.set('arte', opt); loadBrushes(opt);
 const size = () => (opt.tool === 'liquify' ? opt.liqSize || 90 : opt.tool === 'eraser' ? opt.eraser : opt.sizes[opt.brush] || BRUSHES[opt.brush].def);
 const isAnim = () => work?.type === 'anim';
@@ -38,7 +40,7 @@ function paintNow() {
 }
 // Ponta do traço: liga a linha já desenhada até a caneta, e um pouco à frente dela, para não parecer atrasada. Não entra no desenho.
 function tip() {
-  const s = doc.live; if (!opt.fast || !stroke?.raw || !s || doc.sel || s.shape || s.erase || doc.L.lock || doc.L.clip || !['ink', 'grain', 'round'].includes(s.b.tip)) return null;
+  const s = doc.live; if (!opt.fast || !stroke?.raw || !s || doc.sel || s.shape || s.erase || doc.onMask || doc.L.lock || doc.L.clip || !['ink', 'grain', 'round'].includes(s.b.tip)) return null;
   const a = s.last, r = stroke.raw, H = stroke.trail, n = H.at(-1), o = H.find((q) => n.t - q.t < 30) || n, dt = n.t - o.t; let x = r.x, y = r.y;
   if (dt > 4) { const vx = (n.x - o.x) / dt, vy = (n.y - o.y) / dt, k = Math.min(12, 22 / view.s / (Math.hypot(vx, vy) || 1)); x += vx * k; y += vy * k; }
   const from = s.b.tip === 'ink' ? { x: a.mx ?? a.x, y: a.my ?? a.y } : a, lw = s.b.tip === 'ink' ? a.lw || doc.width(a) : doc.width(a) * 0.9, X = [from.x, a.x, r.x, x], Y = [from.y, a.y, r.y, y], m = lw / 2 + 1;
@@ -86,12 +88,14 @@ const pts = new Map(); let stroke = null, pinch = null, lasso = null, drag = nul
 let rect = null; const spot = (e) => { const r = rect ||= cv.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
 function toDoc(p) { const x = p.x - view.x, y = p.y - view.y, c = Math.cos(-view.r), s = Math.sin(-view.r); return { x: (x * c - y * s) / view.s, y: (x * s + y * c) / view.s }; }
 const pressure = (e) => (e.pointerType === 'pen' ? clamp((e.pressure || 0.01) ** (1 / opt.press), 0.02, 1) : 0.6);
+// 0 = caneta em pé ou na posição comum de escrever, 1 = bem deitada
+const lean = (e) => { if (e.pointerType !== 'pen') return 0; let a = e.altitudeAngle; if (a === undefined) { const q = Math.PI / 180, x = Math.tan((e.tiltX || 0) * q), y = Math.tan((e.tiltY || 0) * q); a = Math.PI / 2 - Math.atan(Math.hypot(x, y)); } return clamp((0.87 - a) / 0.6, 0, 1); };
 const two = () => { const [a, b] = [...pts.values()]; return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, d: Math.hypot(a.x - b.x, a.y - b.y) || 1, r: Math.atan2(b.y - a.y, b.x - a.x) }; };
 
 function down(e) {
   if (playing) { stop(); return; }
   cv.setPointerCapture(e.pointerId); rect = null; const s = spot(e); if (e.pointerType === 'pen') { pen = true; if (pts.size) { pts.clear(); pinch = null; if (stroke) cancelStroke(); } }
-  pts.set(e.pointerId, s); const p = { ...toDoc(s), p: pressure(e) };
+  pts.set(e.pointerId, s); const p = { ...toDoc(s), p: pressure(e), t: lean(e) };
   if (e.pointerType === 'touch') {
     tap = { n: Math.max(pts.size, tap?.n || 0), t: tap?.t || performance.now(), moved: tap?.moved || false };
     if (pts.size >= 2) { if (stroke) cancelStroke(); lasso = null; drag = null; camDrag = null; if (sd?.drag) sd = null; pinch = { ...two(), v: { ...view }, f: doc.float && { ...doc.float } }; return; }
@@ -107,11 +111,11 @@ function down(e) {
   if (t === 'fill') { doc.fill(p.x, p.y, opt.color); used(); changed(); return draw(); }
   if (t === 'text') return addText(p);
   if (t === 'lasso') { lasso = [p]; return; }
-  if (t === 'liquify') { if (doc.L.lock) return toast('Esta camada está travada.'); doc.liqBegin(); stroke = { liq: true, last: p, s: { ...p }, raw: p, trail: [] }; liqAt(p, p); return draw(); }
+  if (t === 'liquify') { if (doc.alphaLock) return toast('Esta camada está travada.'); doc.liqBegin(); stroke = { liq: true, last: p, s: { ...p }, raw: p, trail: [] }; liqAt(p, p); return draw(); }
   if (t === 'move') { if (doc.lift()) floatBar(); else toast('Esta camada está vazia.'); return draw(); }
   const erase = t === 'eraser';
   stroke = { s: { ...p }, raw: p, trail: [{ x: p.x, y: p.y, t: e.timeStamp }], used: !erase };
-  doc.begin({ brush: erase && !opt.softEr ? 'nanquim' : opt.brush, color: opt.color, size: size(), opacity: opt.opacity, erase, mirror: opt.mirror, shape: t === 'shape' ? opt.shape : null }, { ...p }); draw();
+  doc.begin({ brush: erase && !opt.softEr ? 'nanquim' : opt.brush, color: opt.color, size: size(), opacity: opt.opacity, erase, lean: opt.tilt, mirror: opt.mirror, shape: t === 'shape' ? opt.shape : null }, { ...p }); draw();
 }
 function move(e) {
   const s = spot(e); if (!pts.has(e.pointerId)) { if (e.pointerType !== 'touch') { hover = toDoc(s); draw(); } return; }
@@ -140,8 +144,8 @@ function raw(e) {
 }
 function feed(list) {
   for (const q of list) {
-    const p = { ...toDoc(spot(q)), p: pressure(q) }; stroke.raw = p; const k = doc.live?.shape ? 1 : 1 - opt.stab * 0.88; // estabilizador
-    stroke.s = { x: stroke.s.x + (p.x - stroke.s.x) * k, y: stroke.s.y + (p.y - stroke.s.y) * k, p: stroke.s.p + (p.p - stroke.s.p) * Math.max(k, 0.4) }; doc.extend({ ...stroke.s });
+    const p = { ...toDoc(spot(q)), p: pressure(q), t: lean(q) }; stroke.raw = p; const k = doc.live?.shape ? 1 : 1 - opt.stab * 0.88; // estabilizador
+    stroke.s = { x: stroke.s.x + (p.x - stroke.s.x) * k, y: stroke.s.y + (p.y - stroke.s.y) * k, p: stroke.s.p + (p.p - stroke.s.p) * Math.max(k, 0.4), t: (stroke.s.t || 0) + (p.t - (stroke.s.t || 0)) * 0.3 }; doc.extend({ ...stroke.s });
     stroke.trail.push({ x: p.x, y: p.y, t: q.timeStamp }); perf.input(q.timeStamp); if (stroke.trail.length > 24) stroke.trail.shift();
   }
   hover = null;
@@ -200,6 +204,7 @@ function selShape(s) {
   g.beginPath(); const [a] = s.pts, b = s.pts.at(-1); if (s.k === 'ret') g.rect(a.x, a.y, b.x - a.x, b.y - a.y); else if (s.k === 'elip') g.ellipse((a.x + b.x) / 2, (a.y + b.y) / 2, Math.abs(b.x - a.x) / 2, Math.abs(b.y - a.y) / 2, 0, 0, 7); else s.pts.forEach((p, i) => (i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
 }
 function selScene() {
+  if (doc.onMask) { const m = doc.live || doc.float ? doc.buf : doc.peek(doc.maskKey()); if (m) { g.globalAlpha = 0.3; g.drawImage(m, 0, 0); g.globalAlpha = 1; } }
   if (doc.sel) { g.drawImage(doc.sel.o, 0, 0); } if (!sd) return; g.lineWidth = 2 / view.s; g.strokeStyle = '#2f7fd0'; g.setLineDash([8 / view.s, 6 / view.s]); selShape(sd); g.stroke(); g.setLineDash([]); if (sd.k === 'poli') for (const p of sd.pts) { g.beginPath(); g.arc(p.x, p.y, 6 / view.s, 0, 7); g.fillStyle = '#fff'; g.fill(); g.stroke(); }
 }
 function selDown(p) {
@@ -215,10 +220,10 @@ function putSel(m) { const r = m && combine(doc.sel?.m, m, opt.selHow || 'nova')
 const selEdit = (fn) => { doc.setSel(fn(doc.sel.m)); if (doc.sel && !doc.sel.m.some((v) => v)) doc.setSel(null); selBar(); draw(); };
 const canPaint = () => { if (!doc.L.visible) toast('Esta camada está escondida.'); else if (doc.L.locked) toast('Esta camada está travada.'); else return true; return false; };
 function selPaint(how) { // apaga ou pinta dentro da seleção
-  if (!doc.sel || !canPaint()) return; const k = doc.key(), q = doc.own(k).getContext('2d'); doc.push(k); if (how === 'apagar') { q.globalCompositeOperation = 'destination-out'; q.drawImage(doc.sel.c, 0, 0); } else { const c = mk(doc.w, doc.h), x = c.getContext('2d'); x.drawImage(doc.sel.c, 0, 0); x.globalCompositeOperation = 'source-in'; x.fillStyle = opt.color; x.fillRect(0, 0, doc.w, doc.h); q.globalAlpha = opt.opacity; q.globalCompositeOperation = doc.L.lock ? 'source-atop' : 'source-over'; q.drawImage(c, 0, 0); used(); } q.globalAlpha = 1; q.globalCompositeOperation = 'source-over'; doc.refresh(); doc.touch(k); changed(); draw();
+  if (!doc.sel || !canPaint()) return; const k = doc.key(), q = doc.own(k).getContext('2d'); doc.push(k); if (how === 'apagar') { q.globalCompositeOperation = 'destination-out'; q.drawImage(doc.sel.c, 0, 0); } else { const c = mk(doc.w, doc.h), x = c.getContext('2d'); x.drawImage(doc.sel.c, 0, 0); x.globalCompositeOperation = 'source-in'; x.fillStyle = opt.color; x.fillRect(0, 0, doc.w, doc.h); q.globalAlpha = opt.opacity; q.globalCompositeOperation = doc.alphaLock ? 'source-atop' : 'source-over'; q.drawImage(c, 0, 0); used(); } q.globalAlpha = 1; q.globalCompositeOperation = 'source-over'; doc.refresh(); doc.touch(k); changed(); draw();
 }
 function selCopy() { // o que está dentro vai para uma camada nova
-  const s = doc.peek(doc.key()); if (!doc.sel || !s) return toast('Esta camada está vazia.'); const c = mk(doc.w, doc.h), x = c.getContext('2d'); x.drawImage(s, 0, 0); x.globalCompositeOperation = 'destination-in'; x.drawImage(doc.sel.c, 0, 0); const name = doc.L.name, n = work.layers.length; addLayer(); if (work.layers.length === n) return; doc.L.name = (name + ' recorte').slice(0, 30); doc.commit(); const k = doc.key(), q = doc.own(k).getContext('2d'); doc.push(k); q.drawImage(c, 0, 0); doc.touch(k); doc.refresh(); afterL(); toast('Copiei para a camada ' + doc.L.name + '.', 2000);
+  const s = doc.masked(doc.peek(doc.key(doc.frame, doc.layer)), doc.L); if (!doc.sel || !s) return toast('Esta camada está vazia.'); const c = mk(doc.w, doc.h), x = c.getContext('2d'); x.drawImage(s, 0, 0); x.globalCompositeOperation = 'destination-in'; x.drawImage(doc.sel.c, 0, 0); const name = doc.L.name, n = work.layers.length; addLayer(); if (work.layers.length === n) return; doc.L.name = (name + ' recorte').slice(0, 30); doc.commit(); const k = doc.key(), q = doc.own(k).getContext('2d'); doc.push(k); q.drawImage(c, 0, 0); doc.touch(k); doc.refresh(); afterL(); toast('Copiei para a camada ' + doc.L.name + '.', 2000);
 }
 function selMove() { if (canPaint()) { if (doc.lift()) { doc.setSel(null); selBar(); floatBar(); } else toast('Não há desenho desta camada dentro da seleção.'); draw(); } }
 function selBar() {
@@ -229,7 +234,7 @@ function selBar() {
 
 // ---------- ajuste de cores: prévia na própria folha, só grava em Aplicar ----------
 async function openAdj() {
-  if (adj || !canPaint()) return; if (doc.float) drop(true); if (playing) stop(); const key = doc.key(), src = await doc.load(key); if (!src) return toast('Esta camada está vazia.'); const base = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, doc.w, doc.h);
+  if (adj || !canPaint()) return; if (doc.onMask) editMask(false); if (doc.float) drop(true); if (playing) stop(); const key = doc.key(), src = await doc.load(key); if (!src) return toast('Esta camada está vazia.'); const base = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, doc.w, doc.h);
   adj = { A: ADJ0(), base, key, all: false }; doc.adj = true; doc.g.buf.putImageData(base, 0, 0); selBar(); adjPanel(); doc.refresh(); draw();
 }
 let adjT = 0; function preview(raw) { if (adjT) return; adjT = requestAnimationFrame(() => { adjT = 0; if (!adj) return; const im = new ImageData(new Uint8ClampedArray(adj.base.data), doc.w, doc.h); if (!raw) adjust(im.data, adj.A, doc.sel?.m); doc.g.buf.putImageData(im, 0, 0); doc.refresh(); draw(); }); }
@@ -249,6 +254,39 @@ async function applyAdj() {
   if (!all) one(key, base); else { doc.group = newId(); $('#b-undo').disabled = true; try { const l = [...new Set(work.frames.map((_, f) => doc.key(f)))]; for (const [i, k] of l.entries()) { say(`Ajustando ${i + 1}/${l.length}`); if (!await doc.load(k)) continue; one(k); await doc.park(); if (i % 12 === 11) { await doc.flush(false); doc.evict(); } } } catch (e) { console.error(e); toast('Parei no meio por falta de espaço. Use Desfazer para voltar.', 6000); } finally { doc.group = null; say(); } await doc.ensure(doc.frame); if (isAnim()) timeline(); }
   doc.refresh(); changed(); draw();
 }
+
+// ---------- máscara da camada: guarda o que fica escondido, sem apagar o desenho ----------
+function maskBar() {
+  let b = $('#maskbar'); if (!b) { b = el('div', { id: 'maskbar' }); $('#area').append(b); } b.hidden = !doc?.onMask; if (b.hidden) return;
+  b.replaceChildren(el('b', {}, 'Máscara de ' + doc.L.name), el('span', {}, 'O pincel esconde, a borracha mostra de novo.'), el('button', { onclick: () => maskFill('inverter') }, 'Inverter'), el('button', { onclick: () => maskFill('limpar') }, 'Mostrar tudo'), el('button', { className: 'primary', onclick: () => editMask(false) }, 'Pronto'));
+}
+function editMask(on) { if (doc.float) drop(true); closeAdj(); doc.maskId = on ? doc.L.id : null; maskBar(); layersUI(); doc.refresh(); draw(); }
+function newMask() { // com uma seleção ativa, esconde o que está fora dela
+  if (!canPaint()) return; doc.L.mask = newId(); const k = doc.maskKey(), q = doc.own(k).getContext('2d'); if (doc.sel) { q.fillStyle = '#000'; q.fillRect(0, 0, doc.w, doc.h); q.globalCompositeOperation = 'destination-out'; q.drawImage(doc.sel.c, 0, 0); q.globalCompositeOperation = 'source-over'; } doc.touch(k); doc.setSel(null); selBar(); changed(); editMask(true); if (isAnim()) thumbs();
+}
+function maskFill(how) { const k = doc.maskKey(), q = doc.own(k).getContext('2d'); doc.push(k); if (how === 'inverter') { q.globalCompositeOperation = 'source-out'; q.fillStyle = '#000'; q.fillRect(0, 0, doc.w, doc.h); q.globalCompositeOperation = 'source-over'; } else q.clearRect(0, 0, doc.w, doc.h); doc.touch(k); doc.refresh(); changed(); draw(); }
+async function applyMask() { // o que está escondido sai de verdade, em todos os quadros
+  const L = doc.L, i = doc.layer; if (!canPaint() || !L.mask) return; if (!await confirmBox('Aplicar a máscara?', 'O que está escondido será apagado do desenho. Dá para desfazer.', 'Aplicar')) return; editMask(false); doc.group = newId();
+  try { const m = await doc.load(doc.maskKey(L)), seen = new Set(); let n = 0; if (m) for (let f = 0; f < work.frames.length; f++) { const k = doc.key(f, i); if (seen.has(k)) continue; seen.add(k); const c = await doc.load(k); if (!c) continue; doc.push(k); const q = c.getContext('2d'); q.globalCompositeOperation = 'destination-out'; q.drawImage(m, 0, 0); q.globalCompositeOperation = 'source-over'; doc.touch(k); await doc.park(); if (++n % 12 === 0) { await doc.flush(false); doc.evict(); } } delete L.mask; doc.commit(); } finally { doc.group = null; } await doc.ensure(doc.frame); afterL();
+}
+
+// ---------- trazer GIF e vídeo para os quadros ----------
+function wav(buf, seconds) { const ch = Math.min(2, buf.numberOfChannels), n = Math.min(buf.length, Math.round(seconds * buf.sampleRate)), d = new DataView(new ArrayBuffer(44 + n * ch * 2)), s = (o, t) => [...t].forEach((c, i) => d.setUint8(o + i, c.charCodeAt(0))); s(0, 'RIFF'); d.setUint32(4, 36 + n * ch * 2, true); s(8, 'WAVEfmt '); d.setUint32(16, 16, true); d.setUint16(20, 1, true); d.setUint16(22, ch, true); d.setUint32(24, buf.sampleRate, true); d.setUint32(28, buf.sampleRate * ch * 2, true); d.setUint16(32, ch * 2, true); d.setUint16(34, 16, true); s(36, 'data'); d.setUint32(40, n * ch * 2, true); const C = Array.from({ length: ch }, (_, k) => buf.getChannelData(k)); for (let i = 0, o = 44; i < n; i++) for (const c of C) { d.setInt16(o, clamp(c[i], -1, 1) * 32767, true); o += 2; } return new Blob([d.buffer], { type: 'audio/wav' }); }
+async function pour(d, li, src, from, seconds) { // desenha a mídia na camada li, um quadro por vez, sem juntar tudo na memória
+  const W = d.work, { times, add } = schedule(W.frames.map((f) => f.hold), from, W.fps, seconds); for (let k = 0; k < add; k++) W.frames.push({ id: newId(), hold: 1 }); const k = Math.min(d.w / src.w, d.h / src.h), w = src.w * k, h = src.h * k;
+  for (const [n, t] of times.entries()) { say(`Quadro ${n + 1}/${times.length}`); const im = await src.at(t.t), key = d.key(t.i, li), q = d.own(key).getContext('2d'); q.imageSmoothingQuality = 'high'; q.drawImage(im, (d.w - w) / 2, (d.h - h) / 2, w, h); d.touch(key); if (n % 10 === 9) { await d.flush(false); d.evict(); } } return times.length;
+}
+async function bringMotion(src, file) {
+  const name = file.name.replace(/\.[^.]+$/, '').slice(0, 30), top = Math.min(60, src.dur), r = await ask(src.video ? 'Trazer o vídeo' : 'Trazer a animação', (c) => {
+    const s = el('input', { type: 'number', min: 0.1, max: 60, step: 0.1, value: +top.toFixed(1) }), fps = el('select', {}, [8, 12, 15, 24, 30].map((v) => el('option', { value: v, selected: v === 12 }, v + ' por segundo'))), snd = el('input', { type: 'checkbox', checked: true }), info = el('p', { className: 'soft', css: 'font-size:14px;margin-top:8px' }), go = (how) => c({ how, s: clamp(+s.value || top, 0.1, top), fps: +fps.value, snd: snd.checked }), upd = () => { info.textContent = `Dura ${src.dur.toFixed(1)} s. Vira ${Math.max(1, Math.round(clamp(+s.value || top, 0.1, top) * (isAnim() ? work.fps : +fps.value)))} quadros.` + (src.dur > 60 ? ' O limite é de 60 segundos por vez.' : ''); }; s.oninput = fps.onchange = upd; upd();
+    return [el('label', { className: 'f' }, 'Quantos segundos', s), !isAnim() && el('label', { className: 'f' }, 'Quadros', fps), src.video && el('label', { className: 'row', css: 'margin-top:10px' }, snd, 'Trazer o som'), info, el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => go('quadros') }, isAnim() ? 'Numa camada nova, a partir daqui' : 'Criar uma animação nova'), el('button', { onclick: () => go('imagem') }, 'Só a primeira imagem'), el('button', { onclick: () => c() }, 'Cancelar'))];
+  }); if (!r) return; if (r.how === 'imagem') return placeStill(await src.at(0), src.w, src.h, name);
+  const sound = async (w, at) => { if (!src.video || !r.snd) return; let b; try { b = await AC().decodeAudioData(await file.arrayBuffer()); } catch { return toast('Trouxe a imagem. Este vídeo não tem som que eu consiga ler.', 5000); } const id = uid(); await db.put('media', { id, blob: wav(b, r.s), name }); w.media = [...(w.media || []), id]; w.audio = [...(w.audio || []), { id, name, at, vol: 1, mute: false }]; };
+  if (isAnim()) { const n = work.layers.length; addLayer(); if (work.layers.length === n) return; doc.L.name = name || 'Vídeo'; const at = startOf(work, doc.frame) / work.fps, f = doc.frame; await pour(doc, doc.layer, src, f, r.s); await sound(work, at); await doc.ensure(doc.frame); side(); timeline(); afterL(); return toast('Pronto: está na camada ' + doc.L.name + '.'); }
+  const k = Math.min(1, 1280 / Math.max(src.w, src.h)), w = newWork({ type: 'anim', name: name || 'Vídeo', w: Math.max(64, Math.round(src.w * k / 2) * 2), h: Math.max(64, Math.round(src.h * k / 2) * 2), fps: r.fps, layers: [newLayer('Vídeo'), newLayer('Animação')] }), d = new Doc(w); await pour(d, 0, src, 0, r.s); await sound(w, 0); d.base = d.metaOf(); await d.flush(); await save(); location.href = 'arte.html?id=' + w.id;
+}
+function placeStill(im, w, h, name) { const k = Math.min(1, doc.w * 1.5 / w), c = mk(w * k, h * k); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); const n = work.layers.length; addLayer(); if (work.layers.length === n) return; doc.L.name = name || 'Imagem'; doc.place(c, Math.min(1, doc.w / c.width, doc.h / c.height)); floatBar(); layersUI(); draw(); }
+async function bringFile(f) { say('Abrindo…'); const src = await openMedia(f, Math.min(4096, Math.max(doc.w, doc.h))); try { say(); if (src.dur > 0) await bringMotion(src, f); else placeStill(await src.at(0), src.w, src.h, 'Imagem'); } finally { src.close(); say(); } }
 
 // ---------- mudanças, salvamento ----------
 let saveT, dirty = false, edits = 0;
@@ -545,11 +583,12 @@ function side() {
   layersUI(); recents(); colorUI(); s.scrollTop = y;
 }
 function layersUI() {
-  const box = $('#layers'), L = doc.L, upd = () => { doc.refresh(); draw(); layersUI(); changed(); }, b = (n, p, f) => el('button', { pressed: p, onclick: f }, n);
-  const list = work.layers.map((l, i) => el('div', { className: 'lay' + (i === doc.layer ? ' on' : '') + (l.clip ? ' clip' : ''), data: { l: i }, css: l.tag ? 'border-left:7px solid ' + l.tag : '', onclick: () => { closeAdj(); if (i === doc.layer) openLayer = !openLayer; if (doc.float) drop(true); doc.layer = i; layersUI(); if (isAnim()) { marksUI(); layerRow(); trail(); if (opt.onion && on().what === 'camada') onion(); } } }, el('button', { label: l.visible ? 'Esconder' : 'Mostrar', onclick: (e) => { e.stopPropagation(); l.visible = !l.visible; upd(); } }, icon(l.visible ? 'eye' : 'off')), small(i), el('div', { css: 'min-width:0' }, el('b', {}, l.name), el('small', {}, [doc.solo === l.id && 'isolada', l.ref && 'referência', l.fixed && isAnim() && 'igual em todos', l.clip && 'recortada', l.lock && 'alfa travado', l.locked && 'travada', l.blend !== 'source-over' && BLENDS.find((x) => x[0] === l.blend)[1], l.opacity < 1 && Math.round(l.opacity * 100) + '%'].filter(Boolean).join(', ')))));
+  maskBar(); const box = $('#layers'), L = doc.L, upd = () => { doc.refresh(); draw(); layersUI(); changed(); }, b = (n, p, f) => el('button', { pressed: p, onclick: f }, n);
+  const list = work.layers.map((l, i) => el('div', { className: 'lay' + (i === doc.layer ? ' on' : '') + (l.clip ? ' clip' : ''), data: { l: i }, css: l.tag ? 'border-left:7px solid ' + l.tag : '', onclick: () => { closeAdj(); if (i === doc.layer) openLayer = !openLayer; if (doc.float) drop(true); doc.layer = i; layersUI(); if (isAnim()) { marksUI(); layerRow(); trail(); if (opt.onion && on().what === 'camada') onion(); } } }, el('button', { label: l.visible ? 'Esconder' : 'Mostrar', onclick: (e) => { e.stopPropagation(); l.visible = !l.visible; upd(); } }, icon(l.visible ? 'eye' : 'off')), small(i), el('div', { css: 'min-width:0' }, el('b', {}, l.name), el('small', {}, [doc.solo === l.id && 'isolada', l.ref && 'referência', l.fixed && isAnim() && 'igual em todos', l.clip && 'recortada', l.mask && (doc.onMask && l === doc.L ? 'editando a máscara' : 'com máscara'), l.lock && 'alfa travado', l.locked && 'travada', l.blend !== 'source-over' && BLENDS.find((x) => x[0] === l.blend)[1], l.opacity < 1 && Math.round(l.opacity * 100) + '%'].filter(Boolean).join(', ')))));
   if (openLayer) list[doc.layer] = el('div', {}, list[doc.layer], el('div', { className: 'lopt' }, el('div', { className: 'row' }, b(icon('up'), false, () => swapL(1)), b(icon('down'), false, () => swapL(-1)), b('Nome', false, renameL), b(icon('copy'), false, dupL), b(icon('trash'), false, delL)),
     el('div', { className: 'row' }, b('Recortar na de baixo', L.clip, () => { L.clip = !L.clip; upd(); }), b('Travar alfa', L.lock, () => { L.lock = !L.lock; upd(); }), b('Travar', L.locked, () => { L.locked = !L.locked; upd(); }), b('Juntar com a de baixo', false, mergeL), isAnim() && b('Igual em todos os quadros', L.fixed, fixL)),
     el('div', { className: 'row' }, b('Ver só esta', doc.solo === L.id, () => { doc.solo = doc.solo === L.id ? null : L.id; doc.refresh(); draw(); layersUI(); }), b('Referência (não exporta)', !!L.ref, () => { if (L.ref) delete L.ref; else L.ref = true; upd(); }), isAnim() && b('Fora do papel vegetal', !!L.noOnion, () => { if (L.noOnion) delete L.noOnion; else L.noOnion = true; upd(); onion(); }), b(L.folder ? 'Pasta: ' + L.folder : 'Pôr em pasta', !!L.folder, folderL), b('Ajustar cores', false, openAdj)),
+    el('div', { className: 'row' }, !L.mask && b(doc.sel ? 'Criar máscara da seleção' : 'Criar máscara', false, newMask), L.mask && b('Editar máscara', doc.onMask, () => editMask(!doc.onMask)), L.mask && b('Aplicar', false, applyMask), L.mask && b('Tirar máscara', false, () => { delete L.mask; afterL(); toast('Máscara retirada: o desenho voltou inteiro. Dá para desfazer.'); })),
     el('div', { className: 'pal', css: 'margin:0 0 8px' }, ['', '#c81f42', '#ff9b54', '#ffd23f', '#57b894', '#5b9be0', '#8f7ad6'].map((c) => { const x = el('button', { label: c ? 'Etiqueta de cor' : 'Sem etiqueta', onclick: () => { if (c) L.tag = c; else delete L.tag; upd(); if (isAnim()) timeline(); } }, c ? '' : '×'); x.style.setProperty('--c', c || '#fff'); return x; })),
     el('select', { onchange: (e) => { L.blend = e.target.value; upd(); } }, BLENDS.map(([v, n]) => el('option', { value: v, selected: v === L.blend }, n))), el('input', { type: 'range', min: 0, max: 1, step: 0.01, value: L.opacity, label: 'Opacidade', oninput: (e) => { L.opacity = +e.target.value; doc.refresh(); draw(); }, onchange: upd })));
   const out = []; for (let i = work.layers.length - 1, cur = null; i >= 0; i--) { const f = work.layers[i].folder || null; if (f && f !== cur) out.push(folderRow(f)); cur = f; if (!f || !(opt.fold ||= {})[f]) out.push(list[i]); }
@@ -571,33 +610,34 @@ function addLayer() { if (work.layers.length >= 24) return toast('O limite é de
 function swapL(d) { const i = doc.layer, j = i + d; if (j < 0 || j >= work.layers.length) return; [work.layers[i], work.layers[j]] = [work.layers[j], work.layers[i]]; doc.layer = j; afterL(); }
 async function renameL() { const L = doc.L, n = await ask('Nome da camada', (c) => { const i = el('input', { type: 'text', value: L.name, maxLength: 30, css: 'margin-top:12px' }); return [i, el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(i.value.trim()) }, 'Salvar'))]; }); if (n) { L.name = n; afterL(); } }
 async function allKeys(l) { const out = [], seen = new Set(), fixed = work.layers[l].fixed || !isAnim(); for (let f = 0; f < (fixed ? 1 : work.frames.length); f++) { const k = doc.key(f, l); if (seen.has(k)) continue; seen.add(k); await doc.load(k); out.push([f, k]); } return out; }
-async function dupL() { if (work.layers.length >= 24) return toast('O limite é de 24 camadas.'); const i = doc.layer, L = newLayer(doc.L.name + ' cópia'), keys = await allKeys(i); Object.assign(L, { ...doc.L, id: L.id, name: L.name }); if (L.same) L.same = { ...L.same }; work.layers.splice(i + 1, 0, L); for (const [f, k] of keys) { const s = doc.peek(k); if (s) { const n = doc.key(f, i + 1); doc.own(n).getContext('2d').drawImage(s, 0, 0); doc.touch(n); } } doc.layer = i + 1; afterL(); }
+async function dupL() { if (work.layers.length >= 24) return toast('O limite é de 24 camadas.'); const i = doc.layer, L = newLayer(doc.L.name + ' cópia'), keys = await allKeys(i); Object.assign(L, { ...doc.L, id: L.id, name: L.name }); if (L.same) L.same = { ...L.same }; if (L.mask) { const m = await doc.load(doc.maskKey(L)); L.mask = newId(); if (m) { doc.own(doc.maskKey(L)).getContext('2d').drawImage(m, 0, 0); doc.touch(doc.maskKey(L)); } } work.layers.splice(i + 1, 0, L); for (const [f, k] of keys) { const s = doc.peek(k); if (s) { const n = doc.key(f, i + 1); doc.own(n).getContext('2d').drawImage(s, 0, 0); doc.touch(n); } } doc.layer = i + 1; afterL(); }
 function delL() { if (work.layers.length < 2) return toast('O desenho precisa de pelo menos uma camada.'); work.layers.splice(doc.layer, 1); doc.layer = Math.max(0, doc.layer - 1); afterL(); toast('Camada apagada. Dá para desfazer.'); }
 async function mergeL() {
   const i = doc.layer; if (!i) return toast('Não há camada embaixo.'); const A = work.layers[i - 1], B = work.layers[i]; if (!!A.fixed !== !!B.fixed && isAnim()) return toast('Só dá para juntar camadas do mesmo tipo.');
   const M = { ...newLayer(A.name), fixed: A.fixed, clip: A.clip, blend: A.blend, opacity: 1, ...(A.folder ? { folder: A.folder } : {}) }, one = A.fixed || !isAnim(), seen = new Map();
-  for (let f = 0; f < (one ? 1 : work.frames.length); f++) { const k = doc.key(f, i), ka = doc.key(f, i - 1), pair = ka + '|' + k, me = one ? 'fixo' : work.frames[f].id; if (seen.has(pair)) { (M.same ||= {})[me] = seen.get(pair); continue; } seen.set(pair, me); const s = await doc.load(k), a = await doc.load(ka), nk = me + '.' + M.id, q = doc.own(nk).getContext('2d'); if (a) { q.globalAlpha = A.opacity; q.drawImage(a, 0, 0); } if (s) { q.globalAlpha = B.opacity; q.globalCompositeOperation = B.clip ? 'source-atop' : B.blend; q.drawImage(s, 0, 0); } q.globalAlpha = 1; q.globalCompositeOperation = 'source-over'; doc.touch(nk); }
+  for (let f = 0; f < (one ? 1 : work.frames.length); f++) { const k = doc.key(f, i), ka = doc.key(f, i - 1), pair = ka + '|' + k, me = one ? 'fixo' : work.frames[f].id; if (seen.has(pair)) { (M.same ||= {})[me] = seen.get(pair); continue; } seen.set(pair, me); for (const x of [A, B]) if (x.mask) await doc.load(doc.maskKey(x)); const s = doc.masked(await doc.load(k), B), a = doc.masked(await doc.load(ka), A), nk = me + '.' + M.id, q = doc.own(nk).getContext('2d'); if (a) { q.globalAlpha = A.opacity; q.drawImage(a, 0, 0); } if (s) { q.globalAlpha = B.opacity; q.globalCompositeOperation = B.clip ? 'source-atop' : B.blend; q.drawImage(s, 0, 0); } q.globalAlpha = 1; q.globalCompositeOperation = 'source-over'; doc.touch(nk); }
   work.layers.splice(i - 1, 2, M); doc.layer = i - 1; afterL();
 }
-async function fixL() { const L = doc.L, i = doc.layer, cur = doc.peek(doc.key()); L.fixed = !L.fixed; const k = doc.key(doc.frame, i); if (cur && !work.cells[k]) { doc.own(k).getContext('2d').drawImage(cur, 0, 0); doc.touch(k); } await doc.ensure(doc.frame); afterL(); }
+async function fixL() { const L = doc.L, i = doc.layer, cur = doc.peek(doc.key(doc.frame, i)); L.fixed = !L.fixed; const k = doc.key(doc.frame, i); if (cur && !work.cells[k]) { doc.own(k).getContext('2d').drawImage(cur, 0, 0); doc.touch(k); } await doc.ensure(doc.frame); afterL(); }
 
 // ---------- barra de cima e ferramentas ----------
 const TOOLS = [['brush', 'Pincel'], ['eraser', 'Borracha'], ['fill', 'Balde'], ['pick', 'Conta-gotas'], ['select', 'Selecionar: retângulo, elipse, área, cor'], ['lasso', 'Laço: selecionar e mover'], ['move', 'Mover e transformar'], ['liquify', 'Caneta mágica (liquify): empurrar, inchar, encolher'], ['shape', 'Formas'], ['text', 'Texto']];
 function setTool(t) { if (doc.float) drop(true); if (t === 'liquify' && opt.tool === 'liquify') { const l = ['empurrar', 'inchar', 'encolher']; opt.liq = l[(l.indexOf(opt.liq || 'empurrar') + 1) % 3]; } if (t === 'liquify') toast('Caneta mágica: ' + (opt.liq || 'empurrar') + ' (toque de novo para trocar; a força é a opacidade)', 2200); if (t === 'shape' && opt.tool === 'shape') { const l = ['linha', 'retangulo', 'elipse']; opt.shape = l[(l.indexOf(opt.shape) + 1) % 3]; } opt.tool = t; sd = null; keep(); selBar(); document.querySelectorAll('[data-t]').forEach((b) => b.setAttribute('aria-pressed', b.dataset.t === t)); if (t === 'shape') toast({ linha: 'Linha', retangulo: 'Retângulo', elipse: 'Elipse' }[opt.shape] + ' (toque de novo para trocar)', 1800); sliders(); draw(); }
 function sliders() { const a = $('#s-size'); if (!a) return; a.value = Math.sqrt(size()); $('#n-size').textContent = size(); $('#s-op').value = opt.opacity; $('#n-op').textContent = Math.round(opt.opacity * 100) + '%'; }
 function chrome() {
-  $('#tools').replaceChildren(...TOOLS.map(([id, n]) => el('button', { data: { t: id }, pressed: opt.tool === id, label: n, onclick: () => setTool(id) }, icon(id))), el('div', { className: 'now' }),
+  const hid = new Set(opt.ui?.off || []), ord = opt.ui?.ord || [], at = (k) => { const i = ord.indexOf(k); return i < 0 ? TOOLS.findIndex((t) => t[0] === k) : i; };
+  $('#tools').replaceChildren(...TOOLS.filter(([k]) => !hid.has(k)).sort((a, b) => at(a[0]) - at(b[0])).map(([id, n]) => el('button', { data: { t: id }, pressed: opt.tool === id, label: n, onclick: () => setTool(id) }, icon(id))), el('div', { className: 'now' }),
     el('label', { className: 'vs' }, 'Grossura', el('input', { id: 's-size', type: 'range', min: 1, max: 17.5, step: 0.1, oninput: (e) => { const v = Math.max(1, Math.round(e.target.value ** 2)); if (opt.tool === 'liquify') opt.liqSize = v; else if (opt.tool === 'eraser') opt.eraser = v; else opt.sizes[opt.brush] = v; sliders(); }, onchange: keep }), el('span', { id: 'n-size' })),
     el('label', { className: 'vs' }, 'Opacidade', el('input', { id: 's-op', type: 'range', min: 0.05, max: 1, step: 0.01, oninput: (e) => { opt.opacity = +e.target.value; sliders(); }, onchange: keep }), el('span', { id: 'n-op' })));
   $('#top').replaceChildren(el('button', { label: 'Voltar', onclick: leave }, icon('left')), el('input', { type: 'text', value: work.name, label: 'Nome do trabalho', maxLength: 40, oninput: (e) => { work.name = e.target.value.trim() || 'Sem título'; changed(); } }), el('span', { id: 'saved' }, 'Salvo'),
     el('button', { id: 'b-undo', label: 'Desfazer', onclick: () => doUndo(true) }, icon('undo')), el('button', { id: 'b-redo', label: 'Refazer', onclick: () => doUndo(false) }, icon('redo')), el('button', { label: 'Ajustar à tela', onclick: fit }, icon('full')), el('span', { className: 'sp' }),
-    el('button', { onclick: () => { const n = !ed.classList.contains('open'); if (innerWidth > 820) ed.classList.toggle('focus'); else ed.classList.toggle('open', n); requestAnimationFrame(keepView); }, label: 'Mostrar ou esconder painéis' }, icon('layers')), !work.cut && !work.vt && el('button', { onclick: resizeMenu, label: 'Mudar o tamanho' }, `${work.w} x ${work.h}`), el('button', { onclick: settings }, icon('gear'), 'Guias'), el('button', { onclick: () => $('#f-img').click() }, icon('plus'), 'Imagem'), el('button', { className: 'primary', onclick: exportMenu }, icon('export'), 'Exportar')); buttons(); sliders();
+    el('button', { onclick: () => { const n = !ed.classList.contains('open'); if (innerWidth > 820) ed.classList.toggle('focus'); else ed.classList.toggle('open', n); requestAnimationFrame(keepView); }, label: 'Mostrar ou esconder painéis' }, icon('layers')), !work.cut && !work.vt && el('button', { onclick: resizeMenu, label: 'Mudar o tamanho' }, `${work.w} x ${work.h}`), el('button', { onclick: settings }, icon('gear'), 'Guias'), el('button', { onclick: () => $('#f-img').click() }, icon('plus'), 'Importar'), el('button', { className: 'primary', onclick: exportMenu }, icon('export'), 'Exportar')); buttons(); sliders();
 }
 function settings() {
   return ask('Guias e caneta', (c) => { const t = (k, n, f) => el('button', { pressed: opt[k], onclick: (e) => { opt[k] = !opt[k]; keep(); e.currentTarget.setAttribute('aria-pressed', opt[k]); f?.(); draw(); } }, n), r = (k, n, a, b) => el('label', { className: 'f' }, n, el('input', { type: 'range', min: a, max: b, step: 0.05, value: opt[k], css: 'width:100%', oninput: (e) => { opt[k] = +e.target.value; keep(); } }));
-    return [el('div', { className: 'row' }, t('mirror', 'Simetria'), t('grid', 'Regra dos terços'), t('persp', 'Perspectiva de 2 pontos'), t('finger', 'Desenhar com o dedo'), t('softEr', 'Borracha com a ponta do pincel'), t('fast', 'Caneta sem atraso', () => toast('Feche e abra o desenho para valer por completo. Desligue só se a tela piscar.', 5000))), r('stab', 'Estabilizador do traço', 0, 1), r('press', 'Leveza da caneta (mais = não precisa apertar)', 0.4, 2.5),
+    return [el('div', { className: 'row' }, t('mirror', 'Simetria'), t('grid', 'Regra dos terços'), t('persp', 'Perspectiva de 2 pontos'), t('finger', 'Desenhar com o dedo'), t('softEr', 'Borracha com a ponta do pincel'), t('fast', 'Caneta sem atraso', () => toast('Feche e abra o desenho para valer por completo. Desligue só se a tela piscar.', 5000))), r('stab', 'Estabilizador do traço', 0, 1), r('press', 'Leveza da caneta (mais = não precisa apertar)', 0.4, 2.5), r('tilt', 'Inclinação da S Pen: deitar a caneta alarga o lápis (0 = desligado)', 0, 1),
       el('label', { className: 'f' }, 'Papel', el('div', { className: 'row', css: 'margin-top:6px' }, [['#ffffff', 'Branco'], ['#f5ecd9', 'Creme'], ['#8d94a0', 'Cinza'], ['#221d33', 'Escuro'], ['none', 'Transparente']].map(([v, n]) => el('button', { onclick: () => { work.paper = v; changed(); draw(); thumbs(); } }, n)))),
-      el('p', { className: 'soft', css: 'margin-top:14px;font-size:14px' }, 'Gestos: dois dedos movem, giram e dão zoom. Toque com dois dedos desfaz, com três refaz. Com a S Pen, o botão lateral pega a cor do desenho.'), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c() }, 'Pronto'), el('button', { onclick: () => { c(); keysMenu(opt, ACTS, keep); } }, 'Atalhos de teclado'), el('button', { onclick: () => { c(); layoutMenu(opt, ed, keep, () => { if (isAnim()) timeline(); requestAnimationFrame(keepView); }); } }, 'Organizar a tela'), el('button', { onclick: () => { c(); versionsMenu('works', work.id, { before: save }); } }, 'Versões'))]; });
+      el('p', { className: 'soft', css: 'margin-top:14px;font-size:14px' }, 'Gestos: dois dedos movem, giram e dão zoom. Toque com dois dedos desfaz, com três refaz. Com a S Pen, o botão lateral pega a cor do desenho.'), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c() }, 'Pronto'), el('button', { onclick: () => { c(); keysMenu(opt, ACTS, keep); } }, 'Atalhos de teclado'), el('button', { onclick: () => { c(); layoutMenu(opt, ed, keep, () => { sideP.use(opt.ui.p ||= {}); chrome(); if (isAnim()) timeline(); requestAnimationFrame(keepView); }, { panel: sideP, tools: TOOLS }); } }, 'Organizar a tela'), el('button', { onclick: () => { c(); versionsMenu('works', work.id, { before: save }); } }, 'Versões'))]; });
 }
 const grow = (k) => { const v = clamp(Math.round(size() * k) + (k > 1 ? 1 : 0), 1, 306); if (opt.tool === 'liquify') opt.liqSize = v; else if (opt.tool === 'eraser') opt.eraser = v; else opt.sizes[opt.brush] = v; sliders(); draw(); };
 const ACTS = {
@@ -615,7 +655,7 @@ async function exportMenu() {
   const name = slug(work.name), png = (c) => new Promise((ok) => c.toBlob(ok, 'image/png'));
   try {
     if (k === 'png' || k === 'pngt') return await deliver(await png(await doc.render(doc.frame, { paper: k === 'png', out: true })), name + '.png');
-    if (k === 'psd') { say('Montando o PSD…'); await doc.ensure(doc.frame); const a = await psd(), kids = work.layers.map((L, i) => ({ name: L.name, opacity: L.opacity, hidden: !L.visible, clipping: !!L.clip, blendMode: PB[L.blend], canvas: doc.peek(doc.key(doc.frame, i)) || undefined })); if (work.paper !== 'none') { const p = mk(doc.w, doc.h), q = p.getContext('2d'); q.fillStyle = work.paper; q.fillRect(0, 0, doc.w, doc.h); kids.unshift({ name: 'Papel', canvas: p }); } const buf = a.writePsd({ width: doc.w, height: doc.h, children: kids, canvas: await doc.render(doc.frame) }); say(); return await deliver(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), name + '.psd'); }
+    if (k === 'psd') { say('Montando o PSD…'); await doc.ensure(doc.frame); const a = await psd(), kids = work.layers.map((L, i) => ({ name: L.name, opacity: L.opacity, hidden: !L.visible, clipping: !!L.clip, blendMode: PB[L.blend], canvas: doc.masked(doc.peek(doc.key(doc.frame, i)), L) || undefined })); if (work.paper !== 'none') { const p = mk(doc.w, doc.h), q = p.getContext('2d'); q.fillStyle = work.paper; q.fillRect(0, 0, doc.w, doc.h); kids.unshift({ name: 'Papel', canvas: p }); } const buf = a.writePsd({ width: doc.w, height: doc.h, children: kids, canvas: await doc.render(doc.frame) }); say(); return await deliver(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), name + '.psd'); }
     if (k === 'vt') return await toVtuber();
     if (k === 'anim') return await exportAnim();
   } catch (e) { console.error(e); toast('Não consegui exportar. ' + (e.message || ''), 6000); } finally { say(); doc.ensure(doc.frame).then(() => { doc.refresh(); draw(); }); }
@@ -656,7 +696,7 @@ async function makeAnim(o) {
 }
 async function exportAnim() { const o = await animOptions(); if (!o) return; const b = await makeAnim(o); say(); await deliver(b, slug(work.name) + (o.f === 'png' ? '.zip' : '.' + o.f)); }
 async function toVtuber() {
-  await doc.ensure(0); const layers = {}; for (const [i, L] of work.layers.entries()) { const c = L.slot && doc.peek(doc.key(0, i)); if (!c) continue; const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height); let any = false; for (let k = 3; k < data.length; k += 64) if (data[k]) { any = true; break; } if (any) layers[L.slot] = await new Promise((ok) => c.toBlob(ok, 'image/png')); }
+  await doc.ensure(0); const layers = {}; for (const [i, L] of work.layers.entries()) { const c = L.slot && doc.masked(doc.peek(doc.key(0, i)), L); if (!c) continue; const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height); let any = false; for (let k = 3; k < data.length; k += 64) if (data[k]) { any = true; break; } if (any) layers[L.slot] = await new Promise((ok) => c.toBlob(ok, 'image/png')); }
   if (!Object.keys(layers).length) return toast('Desenhe pelo menos uma parte primeiro.'); const { DEFAULT_CONFIG } = await import('./character.js'), old = work.avatar && await db.get('avatars', work.avatar);
   const rec = old || { id: 'a' + work.id, type: 'char', config: { ...DEFAULT_CONFIG, acc: [] }, hidden: {}, base: false, created: Date.now(), view: { x: 0, y: 0, scale: 1 } }; Object.assign(rec, { name: work.name.slice(0, 24), layers, thumb: (await doc.render(0, { w: 160 })).toDataURL() }); await db.put('avatars', rec); work.avatar = rec.id; await save(); const s = JSON.parse(localStorage.getItem('vt-settings') || '{}'); localStorage.setItem('vt-settings', JSON.stringify({ ...s, lastAvatar: rec.id })); location.href = 'estudio.html';
 }
@@ -664,7 +704,7 @@ $('#f-img').onchange = async (e) => {
   const f = e.target.files[0]; e.target.value = ''; if (!f) return;
   try {
     if (/\.psd$/i.test(f.name)) { const a = await psd(), p = a.readPsd(await f.arrayBuffer(), { skipThumbnail: true }); await fromPsd(p, f.name.replace(/\.psd$/i, '')); return; }
-    const im = await createImageBitmap(f), k = Math.min(1, doc.w * 1.5 / im.width), c = mk(im.width * k, im.height * k); c.getContext('2d').drawImage(im, 0, 0, c.width, c.height); addLayer(); doc.L.name = 'Imagem'; doc.place(c, Math.min(1, doc.w / c.width, doc.h / c.height)); floatBar(); layersUI(); draw();
+    await bringFile(f);
   } catch (x) { console.error(x); toast('Não consegui abrir esse arquivo. ' + (x.message || ''), 5000); }
 };
 async function fromPsd(p, name) {
@@ -674,15 +714,15 @@ async function fromPsd(p, name) {
 }
 
 // ---------- abrir ----------
-let back = 'arte.html';
+let back = 'arte.html', sideP = null;
 async function leave() { if (doc.float) drop(true); await save(); if (dirty && !await confirmBox('Sair sem salvar?', 'O último desenho não foi salvo.', 'Sair mesmo assim')) return; location.href = back; }
 async function open(w) {
-  opt.tool = 'brush'; work = w; document.body.classList.add('editing'); $('#start').hidden = true; ed.hidden = false; g = cv.getContext('2d', { alpha: false, desynchronized: opt.fast }); doc = new Doc(w); hsv = toHsv(opt.color); applyLayout(opt, ed); chrome(); await doc.loadHistory(); await doc.purge(); if (w.start != null) doc.layer = w.start; await doc.ensure(0); timeline(); side(); doc.refresh(); fit();
+  opt.tool = 'brush'; work = w; document.body.classList.add('editing'); $('#start').hidden = true; ed.hidden = false; g = cv.getContext('2d', { alpha: false, desynchronized: opt.fast }); doc = new Doc(w); hsv = toHsv(opt.color); applyLayout(opt, ed); sideP = panel(ed, $('#side'), (opt.ui ||= {}).p ||= {}, { name: 'Cores e camadas', side: () => (opt.ui?.flip ? 'left' : 'right'), flip: (l) => { opt.ui.flip = l === 'left'; applyLayout(opt, ed); }, save: keep, after: () => requestAnimationFrame(keepView), live: keepView }); chrome(); await doc.loadHistory(); await doc.purge(); if (w.start != null) doc.layer = w.start; await doc.ensure(0); timeline(); side(); doc.refresh(); fit();
   cv.onpointerdown = down; cv.onpointermove = move; cv.addEventListener('pointerrawupdate', raw); cv.onpointerup = cv.onpointercancel = up; cv.onpointerleave = () => { hover = null; draw(); };
   cv.addEventListener('wheel', (e) => { e.preventDefault(); const p = spot(e), k = e.deltaY < 0 ? 1.12 : 0.89; view = { ...view, s: view.s * k, x: p.x - (p.x - view.x) * k, y: p.y - (p.y - view.y) * k }; draw(); }, { passive: false }); cv.oncontextmenu = (e) => e.preventDefault();
   addEventListener('resize', () => requestAnimationFrame(keepView)); document.addEventListener('visibilitychange', () => { if (document.hidden && dirty) save(); }); addEventListener('beforeunload', (e) => { if (dirty) e.preventDefault(); });
   addEventListener('keydown', (e) => { if (e.target.matches('input:not([type=range]),textarea,select') || document.querySelector('dialog[open]')) return; if (e.target.matches('input[type=range]') && /^(arrow|home|end|page)/i.test(e.key)) return; if (e.key === ' ' && e.target.matches('button')) e.target.blur(); runKey(opt, ACTS, e, isAnim()); });
-  artDay(); if (isAnim()) { dragFrames(); await go(0, true); } buttons(); selBar(); setTimeout(() => autoVersion('works', work.id), 4000); window.__arte = { doc, get work() { return work; }, opt, go, play, exportMenu, get view() { return view; }, setTool, addFrame, delFrame, paste, copySel, sel, moveTo, reverse, holdLayer, splitLayer, setCam, setRange, makeAnim, putAudio, putSel, selPaint, selCopy, selMove, openAdj, applyAdj, get adj() { return adj; }, doUndo, save, changed, hold, stop, get playing() { return playing; }, get saved() { return !dirty; } };
+  artDay(); if (isAnim()) { dragFrames(); await go(0, true); } buttons(); selBar(); setTimeout(() => autoVersion('works', work.id), 4000); window.__arte = { doc, get work() { return work; }, opt, go, play, exportMenu, get view() { return view; }, setTool, addFrame, delFrame, paste, copySel, sel, moveTo, reverse, holdLayer, splitLayer, setCam, setRange, makeAnim, putAudio, putSel, selPaint, selCopy, selMove, newMask, editMask, applyMask, maskFill, mergeL, dupL, bringFile, sideP, openAdj, applyAdj, get adj() { return adj; }, doUndo, save, changed, hold, stop, get playing() { return playing; }, get saved() { return !dirty; } };
 }
 const VT = [['hairBack', 'Cabelo de trás'], ['body', 'Corpo e roupa'], ['head', 'Cabeça'], ['mouth', 'Boca fechada'], ['mouthOpen', 'Boca aberta'], ['eyes', 'Olhos abertos'], ['eyesClosed', 'Olhos fechados'], ['brows', 'Sobrancelhas'], ['hairFront', 'Franja'], ['extra', 'Acessórios']];
 async function vtWork() { // molde para desenhar uma personagem de VTuber

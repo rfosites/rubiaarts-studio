@@ -61,14 +61,19 @@ export class Doc {
     this.mem = new Map(); // chave -> { c: canvas, v: versão, saved: versão salva, t: último uso }
     this.comp = mk(this.w, this.h); this.buf = mk(this.w, this.h); this.strokeC = mk(this.w, this.h); this.tmp = mk(this.w, this.h);
     this.g = Object.fromEntries(['comp', 'buf', 'strokeC', 'tmp'].map((k) => [k, this[k].getContext('2d')]));
-    this.undoL = []; this.redoL = []; this.sess = id(); this.n = 0; this.savedH = new Set(); this.base = this.metaOf(); this.rev = new Map(); this.solo = null; this.sel = null; this.adj = false; this.group = null; this.live = null; this.float = null; this.clock = 0;
+    this.undoL = []; this.redoL = []; this.sess = id(); this.n = 0; this.savedH = new Set(); this.base = this.metaOf(); this.rev = new Map(); this.solo = null; this.maskId = null; this.sel = null; this.adj = false; this.group = null; this.live = null; this.float = null; this.clock = 0;
     this.maxCells = clamp(Math.floor(420e6 / (this.w * this.h * 4)), 14, 90);
     this.onChange = () => {};
   }
   get full() { return { x: 0, y: 0, w: this.w, h: this.h }; }
   get L() { return this.work.layers[this.layer]; }
   // L.same: { quadro: quadro de origem }. Um quadro ligado mostra o mesmo desenho do outro (exposição própria de cada camada).
-  key(f = this.frame, l = this.layer) { return keyOf(this.work, this.work.frames[f], this.work.layers[l]); }
+  // Editando a máscara, 'a folha atual' é a máscara: pincel, balde, desfazer e mover funcionam nela.
+  get onMask() { return !!(this.maskId && this.L?.id === this.maskId && this.L.mask); }
+  maskKey(L = this.L) { return 'fixo.' + L.mask; }
+  get alphaLock() { return this.L.lock && !this.onMask; }
+  masked(src, L) { const m = L.mask && this.peek(this.maskKey(L)); if (!src || !m) return src; const c = mk(this.w, this.h), g = c.getContext('2d'); g.drawImage(src, 0, 0); g.globalCompositeOperation = 'destination-out'; g.drawImage(m, 0, 0); return c; }
+  key(f, l) { if (l === undefined) { if (this.onMask) return this.maskKey(); l = this.layer; } f ??= this.frame; return keyOf(this.work, this.work.frames[f], this.work.layers[l]); }
 
   // ---------- células (uma camada em um quadro) ----------
   peek(key) { const m = this.mem.get(key); if (m) m.t = ++this.clock; return m?.c || null; }
@@ -83,16 +88,16 @@ export class Doc {
     const im = await createImageBitmap(rec.blob); if (this.mem.has(key)) return this.peek(key);
     this.own(key).getContext('2d').drawImage(im, 0, 0); im.close(); return this.peek(key);
   }
-  async ensure(f) { await Promise.all(this.work.layers.map((_, l) => this.load(this.key(f, l)))); }
+  async ensure(f) { await Promise.all(this.work.layers.flatMap((L, l) => [this.load(this.key(f, l)), L.mask && this.load(this.maskKey(L))])); }
   evict() {
     if (this.mem.size <= this.maxCells) return;
-    const keep = new Set(this.work.layers.map((_, l) => this.key(this.frame, l)));
+    const keep = new Set(this.work.layers.flatMap((L, l) => [this.key(this.frame, l), L.mask && this.maskKey(L)]));
     const old = [...this.mem].filter(([k, m]) => m.v === m.saved && !keep.has(k)).sort((a, b) => a[1].t - b[1].t);
     for (const [k] of old.slice(0, this.mem.size - this.maxCells)) this.mem.delete(k);
   }
   touch(key) { const m = this.mem.get(key); if (m) m.v++; this.rev.set(key, (this.rev.get(key) || 0) + 1); this.onChange(key); }
   // Assinatura da aparência de um quadro: se não mudou, a imagem pronta (miniatura, reprodução) continua valendo.
-  sig(f) { return this.work.paper + this.work.layers.map((L, l) => { const k = this.key(f, l); return [k, this.rev.get(k) || 0, L.visible, L.opacity, L.blend, L.clip, !!L.ref]; }).join(); }
+  sig(f) { return this.work.paper + this.work.layers.map((L, l) => { const k = this.key(f, l); return [k, this.rev.get(k) || 0, L.visible, L.opacity, L.blend, L.clip, !!L.ref, L.mask || '', L.mask ? this.rev.get(this.maskKey(L)) || 0 : 0]; }).join(); }
 
   // ---------- composição ----------
   // out: imagem final (sem as camadas de referência). only: filtro de camadas.
@@ -100,8 +105,9 @@ export class Doc {
     let base = null, t = this.g.tmp;
     this.work.layers.forEach((L, i) => {
       const cur = live && f === this.frame && i === this.layer && (this.live || this.float || this.adj);
-      const src = cur ? this.buf : this.peek(this.key(f, i));
-      const on = L.visible && !(out && L.ref);
+      let src = cur && !this.onMask ? this.buf : this.peek(this.key(f, i));
+      const on = L.visible && !(out && L.ref), hide = L.mask && (cur && this.onMask ? this.buf : this.peek(this.maskKey(L)));
+      if (src && on && hide) { const n = L.clip && i ? 'mskT' : 'mskB', c = (this[n] ||= mk(this.w, this.h)), q = (this.g[n] ||= c.getContext('2d')); q.globalCompositeOperation = 'source-over'; q.clearRect(r.x, r.y, r.w, r.h); blit(q, src, r); q.globalCompositeOperation = 'destination-out'; blit(q, hide, r); src = c; }
       if (!L.clip || !i) base = on ? src : null;
       if (!on || !src || (moving && L.fixed) || (only && !only(L)) || (live && this.solo && L.id !== this.solo)) return;
       let s = src;
@@ -136,7 +142,8 @@ export class Doc {
     const g = this.g.buf; g.globalCompositeOperation = 'copy'; g.drawImage(this.peek(key), 0, 0); g.globalCompositeOperation = 'source-over';
     if (!o.shape) { p.mx = p.x; p.my = p.y; this.extend(p, true); }
   }
-  width(p) { const { b, size } = this.live; return Math.max(0.6, size * (1 - b.size + b.size * p.p)); }
+  // Caneta deitada: a ponta alarga e clareia, como o lado de um lápis. Só nos pincéis com textura ou borda macia.
+  width(p) { const { b, size, lean } = this.live; return Math.max(0.6, size * (1 - b.size + b.size * p.p) * (lean && p.t && b.tip !== 'ink' ? 1 + 3 * lean * p.t : 1)); }
   extend(p, first) {
     const s = this.live; if (!s) return; let r;
     if (s.shape) r = this.shape(p); else if (!s.tip) r = this.ink(p); else r = this.dabs(p, first);
@@ -149,7 +156,7 @@ export class Doc {
   redoBuf(r) { const g = this.g.buf; g.clearRect(r.x, r.y, r.w, r.h); blit(g, this.peek(this.live.key), r); this.merge(g, r); }
   merge(g, r) {
     const s = this.live; let ink = this.strokeC; if (this.sel) { const t = this.g.tmp; t.save(); t.beginPath(); t.rect(r.x, r.y, r.w, r.h); t.clip(); t.globalCompositeOperation = 'copy'; blit(t, ink, r); t.globalCompositeOperation = 'destination-in'; blit(t, this.sel.c, r); t.restore(); ink = this.tmp; }
-    g.globalAlpha = s.opacity; g.globalCompositeOperation = s.erase ? 'destination-out' : this.L.lock ? 'source-atop' : 'source-over';
+    g.globalAlpha = s.opacity; g.globalCompositeOperation = s.erase ? 'destination-out' : this.alphaLock ? 'source-atop' : 'source-over';
     blit(g, ink, r); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
   }
   sides(fn) { const g = this.g.strokeC; fn(g); if (this.live.mirror) { g.save(); g.translate(this.w, 0); g.scale(-1, 1); fn(g); g.restore(); } }
@@ -166,14 +173,14 @@ export class Doc {
     const s = this.live, a = s.last, b = s.b, d = Math.hypot(p.x - a.x, p.y - a.y), list = []; let pos = first ? 0 : s.dist;
     const step = (q) => Math.max(0.7, this.width(q) * b.gap);
     if (first) list.push(a);
-    else while (pos <= d) { const t = d ? pos / d : 0, q = { x: a.x + (p.x - a.x) * t, y: a.y + (p.y - a.y) * t, p: a.p + (p.p - a.p) * t }; list.push(q); pos += step(q); }
+    else while (pos <= d) { const t = d ? pos / d : 0, q = { x: a.x + (p.x - a.x) * t, y: a.y + (p.y - a.y) * t, p: a.p + (p.p - a.p) * t, t: (a.t || 0) + ((p.t || 0) - (a.t || 0)) * t }; list.push(q); pos += step(q); }
     s.dist = first ? step(a) : pos - d; s.last = p; if (!list.length) return null;
     const texture = s.tip.length > 1;
     for (const q of list) { q.i = Math.floor(Math.random() * s.tip.length); q.r = texture && b.tip !== 'bristle' ? Math.random() * 6.3 : 0; }
     if (b.tip === 'bristle') for (const q of list) q.i = 0;
     this.sides((g) => {
       for (const q of list) {
-        const w = this.width(q); g.globalAlpha = clamp(b.flow * (1 - b.op + b.op * q.p), 0, 1);
+        const w = this.width(q); g.globalAlpha = clamp(b.flow * (1 - b.op + b.op * q.p) * (1 - 0.55 * (s.lean || 0) * (q.t || 0)), 0, 1);
         if (q.r) { g.save(); g.translate(q.x, q.y); g.rotate(q.r); g.drawImage(s.tip[q.i], -w / 2, -w / 2, w, w); g.restore(); } else g.drawImage(s.tip[q.i], q.x - w / 2, q.y - w / 2, w, w);
       }
       g.globalAlpha = 1;
@@ -274,7 +281,7 @@ export class Doc {
     mg.putImageData(im, 0, 0);
     const n = mk(W, H), ng = n.getContext('2d'); for (let a = 0; a < (grow ? 8 : 0); a++) ng.drawImage(m, Math.round(Math.cos(a * Math.PI / 4) * grow), Math.round(Math.sin(a * Math.PI / 4) * grow)); // entra por baixo do traço
     ng.drawImage(m, 0, 0); if (this.sel) { ng.globalCompositeOperation = 'destination-in'; ng.drawImage(this.sel.c, 0, 0); }
-    const key = this.key(), g = this.own(key).getContext('2d'); this.push(key); g.globalCompositeOperation = this.L.lock ? 'source-atop' : 'source-over'; g.drawImage(n, 0, 0); g.globalCompositeOperation = 'source-over'; this.refresh(); this.touch(key);
+    const key = this.key(), g = this.own(key).getContext('2d'); this.push(key); g.globalCompositeOperation = this.alphaLock ? 'source-atop' : 'source-over'; g.drawImage(n, 0, 0); g.globalCompositeOperation = 'source-over'; this.refresh(); this.touch(key);
   }
   // Lê uma cópia: ler direto da composição faz o navegador tirá-la da placa de vídeo, e o traço fica lento.
   read(x, y, w, h) { const c = mk(w, h), g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(this.comp, -x, -y); return g.getImageData(0, 0, w, h).data; }
@@ -338,7 +345,7 @@ export class Doc {
   // Apaga do tablet o que sobrou de camadas, quadros e áudios excluídos que o Desfazer também não usa mais.
   async purge() {
     const metas = [this.base, ...this.steps.filter((e) => e.meta != null).map((e) => e.meta)], ok = new Set(this.steps.map((e) => e.key).filter(Boolean));
-    for (const s of metas) { const o = JSON.parse(s), w = { type: this.work.type }; o.layers.forEach((L) => o.frames.forEach((f) => { ok.add(keyOf(w, f, L)); ok.add('fixo.' + L.id); ok.add(f.id + '.' + L.id); })); }
+    for (const s of metas) { const o = JSON.parse(s), w = { type: this.work.type }; o.layers.forEach((L) => o.frames.forEach((f) => { ok.add(keyOf(w, f, L)); ok.add('fixo.' + L.id); ok.add(f.id + '.' + L.id); })); for (const L of o.layers) if (L.mask) ok.add('fixo.' + L.mask); }
     const cells = Object.keys(this.work.cells).filter((k) => !ok.has(k)), media = (this.work.media || []).filter((m) => !metas.some((s) => s.includes('"' + m + '"')));
     if (cells.length || media.length) { for (const k of cells) delete this.work.cells[k]; if (media.length) this.work.media = this.work.media.filter((m) => !media.includes(m)); await db.putAll({ works: [this.work] }, { cells: cells.map((k) => this.work.id + '/' + k), media }); }
   }

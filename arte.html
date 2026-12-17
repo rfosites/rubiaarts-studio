@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<script>document.documentElement.dataset.theme = localStorage.getItem('kemono-tema') || '';</script>
 <title>Arte | Kemono Studio</title>
 <meta name="theme-color" content="#ffffff">
 <link rel="manifest" href="manifest.webmanifest">
@@ -19,7 +20,7 @@
   <aside id="side"></aside>
   <footer id="time" hidden></footer>
 </div>
-<input id="f-img" type="file" accept="image/*,.psd" hidden>
+<input id="f-img" type="file" accept="image/*,.psd,.svg,.gif,video/*,.mp4,.webm,.mov" hidden>
 <script type="module" src="js/arte.js"></script>
 </body>
 </html>

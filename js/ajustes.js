@@ -1,4 +1,5 @@
 // Personalização do ateliê: pincéis próprios, atalhos de teclado e organização da tela.
+import { panelButtons, THEMES, getTheme, setTheme } from './painel.js';
 import { BRUSHES } from './engine.js';
 import { el, ask, toast, deliver, confirmBox } from './ui.js';
 
@@ -56,15 +57,19 @@ export function keysMenu(opt, acts, keep) {
 
 // ---------- organização da tela ----------
 const UI0 = { flip: false, top: false, side: 266, thin: false }, copy = (o) => JSON.parse(JSON.stringify(o));
+const order = (u, tools) => { const o = u.ord || [], at = (k) => { const i = o.indexOf(k); return i < 0 ? tools.findIndex((t) => t[0] === k) : i; }; return [...tools].sort((a, b) => at(a[0]) - at(b[0])); };
 export function applyLayout(opt, ed) { const u = { ...UI0, ...opt.ui }; ed.classList.toggle('flip', u.flip); ed.classList.toggle('time-top', u.top); ed.classList.toggle('thin', u.thin); ed.style.setProperty('--side', clamp(u.side, 200, 460) + 'px'); }
-export function layoutMenu(opt, ed, keep, after) {
+export function layoutMenu(opt, ed, keep, after, { panel: P, tools } = {}) {
   return ask('Organizar a tela', (c) => {
-    const box = el('div', {}), up = () => { keep(); applyLayout(opt, ed); after(); show(); };
+    const box = el('div', {}), up = () => { applyLayout(opt, ed); after(); keep(); show(); };
     const guard = async () => { const n = await ask('Nome da organização', (k) => { const x = el('input', { type: 'text', value: 'Organização ' + (Object.keys(opt.layouts || {}).length + 1), maxLength: 24, css: 'margin-top:12px' }); return [x, el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => k(x.value.trim()) }, 'Salvar'))]; }); if (n) { (opt.layouts ||= {})[n] = copy({ ui: opt.ui, grade: !!opt.grade, byTime: !!opt.byTime, tz: opt.tz || 1 }); up(); } };
     const show = () => {
       const u = (opt.ui = { ...UI0, ...opt.ui }), t = (k, n) => el('button', { pressed: u[k], onclick: () => { u[k] = !u[k]; up(); } }, n), L = opt.layouts || {};
-      box.replaceChildren(el('div', { className: 'row', css: 'margin-top:12px' }, t('flip', 'Ferramentas à direita (canhoto)'), t('top', 'Linha do tempo em cima'), t('thin', 'Botões menores')), el('label', { className: 'f' }, 'Largura do painel lateral', el('input', { type: 'range', min: 200, max: 460, step: 2, value: u.side, css: 'width:100%', oninput: (e) => { u.side = +e.target.value; applyLayout(opt, ed); }, onchange: up })),
-        el('p', { className: 'f' }, 'Minhas organizações'), el('div', { className: 'row' }, Object.keys(L).map((n) => el('span', { className: 'row', css: 'gap:2px' }, el('button', { onclick: () => { Object.assign(opt, copy(L[n])); up(); } }, n), el('button', { label: 'Apagar ' + n, onclick: () => { delete L[n]; up(); } }, '×'))), el('button', { onclick: guard }, '+ Guardar a atual')));
+      box.replaceChildren(...[el('div', { className: 'row', css: 'margin-top:12px' }, t('flip', 'Ferramentas à direita (canhoto)'), t('top', 'Linha do tempo em cima'), t('thin', 'Botões menores')), el('label', { className: 'f' }, 'Largura do painel lateral', el('input', { type: 'range', min: 200, max: 460, step: 2, value: u.side, css: 'width:100%', oninput: (e) => { u.side = +e.target.value; if (u.p) delete u.p.dw; applyLayout(opt, ed); P?.show(); }, onchange: up })),
+        P && el('p', { className: 'f' }, 'Painel de cores e camadas'), P && el('div', { className: 'row', css: 'margin-top:6px' }, panelButtons(P, 'Painel', up)), P && el('p', { className: 'soft', css: 'font-size:13px;margin-top:4px' }, 'Solto, arraste pela barra de cima. Leve até a borda da tela para encaixar daquele lado. Numa tela estreita ele vira gaveta.'),
+        el('p', { className: 'f' }, 'Tema'), el('div', { className: 'row', css: 'margin-top:6px' }, THEMES.map(([k, n]) => el('button', { pressed: getTheme() === k, onclick: () => { setTheme(k); show(); } }, n))),
+        tools && el('p', { className: 'f' }, 'Barra de ferramentas'), tools && el('div', { css: 'margin-top:6px' }, order(u, tools).map(([k, n], i, l) => el('div', { className: 'row', css: 'margin:0 0 4px;flex-wrap:nowrap' }, el('button', { css: 'flex:1;justify-content:flex-start;min-height:36px;font-size:13.5px', pressed: !(u.off || []).includes(k), onclick: () => { u.off = (u.off || []).includes(k) ? u.off.filter((x) => x !== k) : [...(u.off || []), k]; if (u.off.length >= tools.length) u.off.pop(); up(); } }, n.split(':')[0]), ...[[-1, '↑', 'Subir '], [1, '↓', 'Descer ']].map(([d, t2, a]) => el('button', { css: 'min-height:36px', label: a + n.split(':')[0], disabled: !l[i + d], onclick: () => { const o = l.map((x) => x[0]); [o[i], o[i + d]] = [o[i + d], o[i]]; u.ord = o; up(); } }, t2))))),
+        el('p', { className: 'f' }, 'Minhas organizações'), el('div', { className: 'row' }, Object.keys(L).map((n) => el('span', { className: 'row', css: 'gap:2px' }, el('button', { onclick: () => { Object.assign(opt, copy(L[n])); up(); } }, n), el('button', { label: 'Apagar ' + n, onclick: () => { delete L[n]; up(); } }, '×'))), el('button', { onclick: guard }, '+ Guardar a atual'))].filter(Boolean));
     }; show();
     return [box, el('div', { className: 'row', css: 'margin-top:14px' }, el('button', { className: 'primary', onclick: () => c() }, 'Pronto'), el('button', { onclick: () => { opt.ui = { ...UI0 }; up(); } }, 'Voltar ao padrão'))];
   });

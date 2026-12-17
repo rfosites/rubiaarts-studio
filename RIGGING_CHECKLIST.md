@@ -86,5 +86,7 @@ Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simu
 - [x] Lip sync: as formas por vogal agora valem no Estúdio (antes só o volume chegava); calibrar com a própria voz
 - [x] Física: rigidez, massa, ângulo máximo, barreiras, encadeamento, copiar/colar, pausar
 - [x] Seleção e ajuste de cores no desenho; "Procurar problemas" no rig; cópia de segurança e versões
-- [ ] Falta: máscara de camada, biblioteca de componentes, mapa visual de conexões, painéis de arrastar, inclinação da S Pen, importar SVG/GIF/MP4
+- [x] Máscara de camada (esconder sem apagar), biblioteca de componentes, mapa de conexões, painéis soltos, temas, barra de ferramentas própria
+- [x] Inclinação da S Pen (calculada e testada por conta; falta sentir na caneta real), importar SVG, GIF e vídeo (tests/extras.test.mjs + navegador)
+- [ ] Ainda de fora: colisão real entre peças (há barreiras na física), WebM transparente
 - [ ] .moc3 não é possível (formato fechado). Nada testado em tablet, S Pen, câmera ou microfone reais

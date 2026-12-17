@@ -133,7 +133,7 @@ export async function fromWork(work, onStep = () => {}) {
   for (let i = 0; i < work.layers.length; i++) {
     const L = work.layers[i]; onStep(`Camada ${i + 1} de ${work.layers.length}`);
     const key = (L.fixed || work.type === 'draw' ? 'fixo' : work.frames[0].id) + '.' + L.id, rec = await db.get('cells', work.id + '/' + key); if (!rec) continue;
-    const b = await createImageBitmap(rec.blob), c = canvasOf(work.w * k, work.h * k); c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); b.close();
+    const b = await createImageBitmap(rec.blob), c = canvasOf(work.w * k, work.h * k); c.getContext('2d').drawImage(b, 0, 0, c.width, c.height); b.close(); const mr = L.mask && await db.get('cells', work.id + '/fixo.' + L.mask); if (mr) { const mb = await createImageBitmap(mr.blob), q = c.getContext('2d'); q.globalCompositeOperation = 'destination-out'; q.drawImage(mb, 0, 0, c.width, c.height); q.globalCompositeOperation = 'source-over'; mb.close(); }
     const tr = trim(c); if (tr) await addLayer(m, L.name, tr.c, tr.x, tr.y, { z: (z += 10), opacity: L.opacity, visible: L.visible }, media);
   }
   if (!m.meshes.length) throw new Error('Esse desenho está vazio.');

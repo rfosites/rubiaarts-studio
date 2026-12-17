@@ -21,6 +21,9 @@ import { History } from '../history.js';
 import { alphaMask, autoMesh, uncovered } from './mesh.js';
 import { versionsMenu, autoVersion } from '../backup.js';
 import { diagnose } from './diag.js';
+import { compsMenu } from './comps.js';
+import { mapMenu } from './mapa.js';
+import { panel, panelButtons, THEMES, getTheme, setTheme } from '../painel.js';
 import { setOpacityKey, VISEME_DEFAULTS } from './engine.js';
 import { INTERP, gluePairs, autoSkin, T0, pivotOf, setPivot, ease } from './engine.js';
 
@@ -108,7 +111,7 @@ async function openModel(id) {
     if (tex.size < M.textures.length) toast('Algumas imagens desta personagem não estão no tablet.', 6000);
     ev = new Evaluator(M); rt = new RigRuntime(M); values = ev.defaults(); sel = []; vsel.clear(); active = null; editExp = null; curExp = null; mode = 'model'; tool = 'sel';
     $('#lib').hidden = true; $('#ed').hidden = false; document.body.classList.add('editing'); history.replaceState(null, '', 'rig.html?id=' + M.id);
-    setTimeout(() => M?.id === id && !$('#ed').hidden && autoVersion('avatars', id), 5000); resize(); fitView(); ui(); b.done(); if (back) { toast('Recuperei a última alteração, que não tinha sido salva.', 5000); changed(); }
+    setTimeout(() => M?.id === id && !$('#ed').hidden && autoVersion('avatars', id), 5000); panels(); resize(); fitView(); ui(); b.done(); if (back) { toast('Recuperei a última alteração, que não tinha sido salva.', 5000); changed(); }
   } catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui abrir.', 6000); showLib(); }
 }
 async function closeModel() { leaveCtx(); await saveNow(); await gcTextures(); await H.flush(); M = null; H = null; showLib(); }
@@ -511,7 +514,7 @@ function syncTop() {
     el('div', { className: 'modes' }, modeBtn('model', 'Modelar'), modeBtn('expr', 'Expressões'), modeBtn('phys', 'Física'), modeBtn('test', 'Testar')),
     el('span', { className: 'sp' }), el('span', { id: 'saved' }, 'Salvo'),
     el('button', { className: 'drawer', onclick: () => $('#ed').classList.toggle('showL') }, icon('layers'), 'Peças'), el('button', { className: 'drawer', onclick: () => $('#ed').classList.toggle('showR') }, icon('gear'), 'Painel'),
-    el('button', { onclick: exportMenu }, icon('export'), 'Exportar'), el('button', { className: 'primary', onclick: useInStudio }, icon('face'), 'Usar no VTuber'));
+    el('button', { onclick: screenMenu, label: 'Organizar a tela' }, icon('gear')), el('button', { onclick: exportMenu }, icon('export'), 'Exportar'), el('button', { className: 'primary', onclick: useInStudio }, icon('face'), 'Usar no VTuber'));
 }
 function setMode(k) {
   if (mode === k) return; if (k !== 'model') leaveCtx(); mode = k; look = null; rt.phys.reset();
@@ -566,7 +569,7 @@ function left() {
     return [row, ...(closedTree.has(o.id) ? [] : kids.flatMap((k) => node(k, depth + 1)))];
   };
   const roots = [...M.deformers.filter((d) => !d.parent), ...M.meshes.filter((x) => !x.parent).sort((a, b) => b.z - a.z)];
-  L.replaceChildren(el('h3', {}, `Peças (${M.meshes.length})`, el('span', { className: 'row', css: 'gap:4px' }, el('button', { label: 'Trazer mais arte (PSD, PNG...)', onclick: () => { addArt = true; $('#f-art').click(); } }, icon('plus'), 'Arte'), el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); left(); } }, 'Várias'))), ...roots.flatMap((o) => node(o, 0)));
+  L.replaceChildren(el('h3', {}, `Peças (${M.meshes.length})`, el('span', { className: 'row', css: 'gap:4px' }, el('button', { label: 'Trazer mais arte (PSD, PNG...)', onclick: () => { addArt = true; $('#f-art').click(); } }, icon('plus'), 'Arte'), el('button', { onclick: openComps }, 'Biblioteca'), el('button', { pressed: multi, onclick: () => { multi = !multi; opts(); left(); } }, 'Várias'))), ...roots.flatMap((o) => node(o, 0)));
 }
 
 // painel da direita
@@ -574,12 +577,25 @@ function right() { const r = $('#right'); r.replaceChildren(...(mode === 'model'
 
 function modelPanel() {
   const o = prim(), out = [];
-  if (!M.deformers.length) out.push(el('div', { className: 'box', css: 'margin:0 0 12px;background:#fff8dc' }, el('b', {}, 'Comece pelo rig automático'), el('p', { css: 'font-size:13.5px;margin:4px 0 8px' }, 'Ele monta cabeça, olhos, boca, sobrancelhas, corpo e cabelo com física, pelos nomes das camadas. Depois você ajusta cada forma.'), el('button', { className: 'primary', onclick: runAuto }, icon('wand'), 'Rig automático')));
+  if (!M.deformers.length) out.push(el('div', { className: 'box', css: 'margin:0 0 12px;background:var(--note)' }, el('b', {}, 'Comece pelo rig automático'), el('p', { css: 'font-size:13.5px;margin:4px 0 8px' }, 'Ele monta cabeça, olhos, boca, sobrancelhas, corpo e cabelo com física, pelos nomes das camadas. Depois você ajusta cada forma.'), el('button', { className: 'primary', onclick: runAuto }, icon('wand'), 'Rig automático')));
   if (o) out.push(props(o));
   const ap = activeP(); if (ap && !editExp) out.push(keyBlock(ap));
-  out.push(paramsBlock(), el('div', { className: 'row', css: 'margin-top:14px' }, el('button', { onclick: diagMenu }, 'Procurar problemas')));
+  out.push(paramsBlock(), el('div', { className: 'row', css: 'margin-top:14px' }, el('button', { onclick: diagMenu }, 'Procurar problemas'), el('button', { onclick: () => openMap() }, 'Mapa de conexões')));
   return out;
 }
+const compX = { M: () => M, sel: () => sel.filter((id) => obj(id)), expr: () => (M.expressions.includes(curExp) ? curExp : null), clip: () => meshClip, snap, undo: () => undoL.pop(), texture: async (id, blob) => { const b = await S.decode(blob); R.setTexture(id, b); b.close(); },
+  done(ids, msg) { for (const p of M.params) values[p.id] ??= p.def; rebuild(); rt.phys.reset(); if (ids.length) { mode = 'model'; sel = ids; multi = ids.length > 1; tool = 'xf'; vsel.clear(); $('#area').className = ''; } ui(); changed(); toast(msg, 6000); }, exprDone(e) { curExp = e; for (const p of M.params) values[p.id] ??= p.def; rebuild(); setMode('expr'); ui(); changed(); toast('Expressão ' + e.name + ' adicionada.'); }, useClip(c) { meshClip = c; const o = prim(); if (o && isMesh(o)) pasteMesh(o); else toast('Malha copiada. Escolha uma peça e toque em Colar malha.', 5000); ui(); } };
+const openComps = () => (ctx ? toast('Conclua a edição da expressão ou aparência primeiro.') : compsMenu(compX));
+function openMap() { if (ctx) return toast('Conclua a edição da expressão ou aparência primeiro.'); return mapMenu({ M: () => M, snap, done: () => { for (const p of M.params) values[p.id] ??= p.def; rebuild(); rt.phys.reset(); changed(); ui(); }, go: (o, p, kind) => { if (kind === 'fisica') return setMode('phys'); if (kind === 'expr') return setMode('expr'); setMode('model'); if (o) { sel = [o]; vsel.clear(); } if (p) active = p; ui(); } }, sel[0] ? 'o:' + sel[0] : null); }
+// Organização da tela deste editor
+const scr = (() => { try { return JSON.parse(localStorage.getItem('kemono-rig-tela')) || {}; } catch { return {}; } })(), keepScr = () => localStorage.setItem('kemono-rig-tela', JSON.stringify(scr)); let panL = null, panR = null;
+function panels() {
+  if (panL) { panL.show(); panR.show(); return; } const e = $('#ed'), turn = () => e.classList.toggle('flip', !!scr.flip), re = () => requestAnimationFrame(resize); turn();
+  const mk2 = (id, key, name, own) => panel(e, $(id), scr[key] ||= {}, { name, minW: 1000, side: () => (!!scr.flip === (own === 'left') ? 'right' : 'left'), flip: (l) => { scr.flip = l !== own; turn(); panL?.show(); panR?.show(); }, save: keepScr, after: re, live: re }); panL = mk2('#left', 'l', 'Peças', 'left'); panR = mk2('#right', 'r', 'Painel', 'right');
+}
+function screenMenu() {
+  return ask('Organizar a tela', (c) => { const box = el('div', {}), show = () => box.replaceChildren(el('p', { className: 'f', css: 'font-weight:800;margin-top:12px' }, 'Peças'), el('div', { className: 'row', css: 'margin-top:6px' }, panelButtons(panL, 'Peças', show)), el('p', { className: 'f', css: 'font-weight:800;margin-top:12px' }, 'Painel'), el('div', { className: 'row', css: 'margin-top:6px' }, panelButtons(panR, 'Painel', show)), el('div', { className: 'row', css: 'margin-top:12px' }, el('button', { pressed: !!scr.flip, onclick: () => { scr.flip = !scr.flip; keepScr(); $('#ed').classList.toggle('flip', scr.flip); panL.show(); panR.show(); show(); } }, 'Trocar os lados')), el('p', { className: 'f', css: 'font-weight:800;margin-top:12px' }, 'Tema'), el('div', { className: 'row', css: 'margin-top:6px' }, THEMES.map(([k, n]) => el('button', { pressed: getTheme() === k, onclick: () => { setTheme(k); show(); } }, n)))); show(); return [box, el('p', { className: 'soft', css: 'font-size:13px;margin-top:8px' }, 'Painel solto: arraste pela barra. Leve até a borda da tela para encaixar.'), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => { c(); re2(); } }, 'Pronto'), el('button', { onclick: () => { delete scr.flip; $('#ed').classList.remove('flip'); panL.reset(); panR.reset(); keepScr(); show(); } }, 'Voltar ao padrão'))]; }); }
+const re2 = () => requestAnimationFrame(resize);
 // Lista de problemas do rig. Tocar numa linha mostra o lugar; nada é corrigido sozinho.
 async function diagMenu() {
   const b = busy('Examinando…'); await new Promise((r) => setTimeout(r, 30)); let L; try { L = diagnose(M); } finally { b.done(); } const erros = L.filter((x) => x.level === 'erro').length;

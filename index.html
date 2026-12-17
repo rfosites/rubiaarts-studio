@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script>document.documentElement.dataset.theme = localStorage.getItem('kemono-tema') || '';</script>
 <title>Kemono Studio</title>
 <meta name="description" content="Central de desenho, animação e VTuber.">
 <meta name="theme-color" content="#ffd23f">
@@ -14,7 +15,7 @@
 .hero > div { max-width: 1180px; margin: 0 auto; padding: max(18px, env(safe-area-inset-top)) 16px 0; display: grid; grid-template-columns: 300px 1fr; gap: 22px; align-items: end; }
 #mascote { width: 300px; height: 300px; display: block; touch-action: none; }
 .say { align-self: center; padding-bottom: 22px; } .say h1 { font-size: clamp(32px, 5vw, 50px); } .say h1 b { color: var(--ruby); }
-.balao { position: relative; background: #fff; border: 3px solid var(--line); border-radius: 20px; padding: 15px 18px; margin-top: 16px; max-width: 620px; font-size: 18px; font-weight: 600; } .balao::before { content: ""; position: absolute; left: -15px; bottom: 34px; width: 24px; height: 24px; background: #fff; border: solid var(--line); border-width: 0 0 3px 3px; transform: rotate(45deg) skew(12deg, 12deg); }
+.balao { position: relative; background: var(--card); border: 3px solid var(--line); border-radius: 20px; padding: 15px 18px; margin-top: 16px; max-width: 620px; font-size: 18px; font-weight: 600; } .balao::before { content: ""; position: absolute; left: -15px; bottom: 34px; width: 24px; height: 24px; background: var(--card); border: solid var(--line); border-width: 0 0 3px 3px; transform: rotate(45deg) skew(12deg, 12deg); }
 .apps { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; } .app { flex-direction: column; align-items: flex-start; justify-content: flex-start; padding: 18px; border-width: 3px; border-radius: 18px; gap: 6px; font-size: 19px; font-weight: 900; } .app svg { width: 34px; height: 34px; color: var(--ruby); } .app small { font-size: 14px; font-weight: 500; color: var(--soft); line-height: 1.4; }
 .two { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; margin: 30px 0; } .two h2 { font-size: 20px; } .two p { margin: 8px 0 14px; } #desafio { font-size: 19px; font-weight: 700; }
 .dias { display: flex; gap: 6px; margin-top: 12px; } .dias i { flex: 1; text-align: center; font-style: normal; font-size: 13px; font-weight: 800; border: 2px solid var(--line); border-radius: 10px; padding: 8px 0; } .dias i.on { background: var(--yellow); }
