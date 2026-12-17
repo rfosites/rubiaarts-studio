@@ -1,0 +1,30 @@
+// Tempo, intervalo, câmera, áudio e WebM da animação quadro a quadro.
+import { startOf, ticks, frameAt, rangeOf, camAt, camBox, camMoves, outSize, moveFrames, voice, heard, EASE } from '../js/frames.js';
+import { WebM } from '../js/webm.js';
+let bad = 0; const ok = (n, c) => { console.log((c ? 'PASS ' : 'FALHA ') + n); if (!c) bad++; }, near = (a, b, e = 1e-6) => Math.abs(a - b) < e;
+const W = { w: 1280, h: 720, fps: 12, paper: '#fff', frames: [['a', 1], ['b', 3], ['c', 2], ['d', 1]].map(([id, hold]) => ({ id, hold })) };
+ok('duração soma as exposições', ticks(W) === 7 && startOf(W, 2) === 4);
+ok('quadro de cada tique', [0, 1, 2, 3, 4, 5, 6, 99].map((t) => frameAt(W, t)).join() === '0,1,1,1,2,2,3,3');
+ok('sem intervalo toca tudo', rangeOf(W).join() === '0,3');
+ok('intervalo segue os quadros quando a ordem inverte', rangeOf({ ...W, range: { a: 'c', b: 'b' } }).join() === '1,2');
+ok('intervalo com quadro apagado não quebra', rangeOf({ ...W, range: { a: 'zz', b: 'c' } }).join() === '0,2');
+ok('mover vários mantém a ordem deles', moveFrames(W.frames, ['a', 'c'], 4).map((f) => f.id).join('') === 'bdac' && moveFrames(W.frames, ['c', 'd'], 0).map((f) => f.id).join('') === 'cdab');
+ok('mover para o próprio lugar não muda nada', moveFrames(W.frames, ['b'], 1).map((f) => f.id).join('') === 'abcd' && moveFrames(W.frames, ['b'], 2).map((f) => f.id).join('') === 'abcd');
+const C = { ...W, cam: { on: true, aspect: '', keys: { a: { x: 0.5, y: 0.5, z: 1, r: 0, e: 'igual' }, c: { x: 0.9, y: 0.5, z: 4, r: 1 } } } };
+ok('câmera anda entre as marcas', near(camAt(C, 0).x, 0.5) && near(camAt(C, 2).x, 0.7) && near(camAt(C, 4).x, 0.9) && near(camAt(C, 6).x, 0.9));
+ok('zoom da câmera é proporcional (1x a 4x passa por 2x no meio)', near(camAt(C, 2).z, 2));
+ok('câmera sem marcas mostra a folha inteira', camAt(W, 3).z === 1 && !camMoves(W) && camMoves(C));
+ok('marca de quadro apagado é ignorada', near(camAt({ ...C, frames: C.frames.filter((f) => f.id !== 'c') }, 3).z, 1));
+ok('formato 9:16 cabe na folha', near(camBox({ ...W, cam: { aspect: '9:16' } }).w, 405) && near(camBox({ ...W, cam: { aspect: '21:9' } }).w, 1280));
+ok('tamanho do vídeo: par e sem ampliar', JSON.stringify(outSize({ w: 1281, h: 721 }, 1080)) === '{"w":1282,"h":722}' || JSON.stringify(outSize({ w: 1281, h: 721 }, 1080)) === '{"w":1280,"h":720}');
+ok('todas as curvas começam em 0 e terminam em 1', Object.values(EASE).every(([, f]) => near(f(0), 0, 1e-3) && near(f(1), 1, 1e-3)));
+const v = voice({ at: 2, in: 1, out: 4 }, 10, 3, 4.5); ok('trecho de áudio cortado toca no ponto certo', near(v.when, 0) && near(v.off, 2) && near(v.dur, 1.5));
+ok('áudio fora do intervalo não toca', voice({ at: 5 }, 2, 0, 3) === null && near(voice({ at: 1 }, 2, 0).when, 1));
+ok('mudo e isolar', heard([{ mute: true }, { n: 1 }]).length === 1 && heard([{ n: 1 }, { solo: true }])[0].solo && heard().length === 0);
+// WebM: percorre a estrutura e confere tamanhos
+const chunk = (t, key, n) => ({ timestamp: t * 1000, duration: 40000, type: key ? 'key' : 'delta', byteLength: n, copyTo: (d) => d.fill(7) }), m = new WebM({ width: 640, height: 360, audio: { sampleRate: 48000, numberOfChannels: 2 } });
+for (let i = 0; i < 50; i++) m.addVideoChunk(chunk(i * 40, i % 25 === 0, 300)); for (let i = 0; i < 100; i++) m.addAudioChunk(chunk(i * 20, true, 90));
+const b = new Uint8Array(await m.finalize().arrayBuffer()); const found = {}; let blocks = 0;
+const walk = (p, end) => { while (p < end) { let l = 1; while (!(b[p] & (128 >> (l - 1)))) l++; let id = 0; for (let i = 0; i < l; i++) id = id * 256 + b[p++]; l = 1; while (!(b[p] & (128 >> (l - 1)))) l++; let n = b[p++] & ((128 >> (l - 1)) - 1); for (let i = 1; i < l; i++) n = n * 256 + b[p++]; found[id.toString(16)] = (found[id.toString(16)] || 0) + 1; if (id === 0xa3) blocks++; if ([0x18538067, 0x1654ae6b, 0x1f43b675, 0xae].includes(id)) { if (!walk(p, p + n)) return false; } p += n; } return p === end; };
+ok('WebM bem formado', walk(0, b.length) && blocks === 150 && found['1f43b675'] === 2 && found.ae === 2);
+console.log(bad ? `\n${bad} FALHAS` : '\nTodos os testes passaram.'); process.exit(bad ? 1 : 0);

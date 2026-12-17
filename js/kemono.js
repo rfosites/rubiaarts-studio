@@ -2,6 +2,7 @@
 import { db, uid, persistStorage } from './db.js';
 import { $, el, icon, toast, ask, confirmBox, deliver, slug, artDay, offline, dims } from './ui.js';
 import { Doc, deleteWork } from './engine.js';
+import { shoot } from './frames.js';
 
 const app = $('#app'), pick = (a) => a[Math.floor(Math.random() * a.length)]; let P = null, tab = 'ideia', saveT, thumbs = {}, player = null;
 const TABS = [['ideia', 'Ideia'], ['roteiro', 'Roteiro'], ['personagens', 'Personagens'], ['storyboard', 'Storyboard'], ['producao', 'Produção'], ['montagem', 'Montagem']];
@@ -62,11 +63,11 @@ $('#f-music').onchange = async (e) => { const f = e.target.files[0]; e.target.va
 // ---------- montagem: toca ou exporta o filme ----------
 async function cutFrames(c, w) { // quadros já prontos de um corte
   const a = (c.animId && await db.get('works', c.animId)) || (c.boardId && await db.get('works', c.boardId)); if (!a) return null; const d = new Doc(a), out = []; let ms = 0;
-  for (let i = 0; i < a.frames.length; i++) { const k = await d.render(i, { w: Math.min(w, a.w) }), m = a.type === 'anim' && a.frames.length > 1 ? 1000 / a.fps * a.frames[i].hold : 1e9; out.push({ c: k, t: ms }); ms += m; d.evict(); } return { f: out, ms };
+  for (let i = 0; i < a.frames.length; i++) { const k = await d.render(i, { w: Math.min(w, a.w), out: true }), m = a.type === 'anim' && a.frames.length > 1 ? 1000 / a.fps * a.frames[i].hold : 1e9; out.push({ c: k, t: ms }); ms += m; d.evict(); } return { f: out, ms, work: a };
 }
 function paintCut(g, c, i, data, t) {
   const W = g.canvas.width, H = g.canvas.height, k = Math.min(1, t / c.dur), e = k * k * (3 - 2 * k); g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);
-  if (data) { let m = (t * 1000) % data.ms, f = data.f[0]; for (const x of data.f) if (x.t <= m) f = x; let z = 1, x = 0, y = 0; if (c.move === 'Aproximar') z = 1 + e * 0.22; if (c.move === 'Afastar') z = 1.22 - e * 0.22; if (c.move.startsWith('Ir')) { z = 1.16; x = (c.move.endsWith('direita') ? 0.5 - e : e - 0.5) * W * 0.15; } if (c.move === 'Subir') { z = 1.16; y = (e - 0.5) * H * 0.15; } if (c.move === 'Tremer') { z = 1.06; const q = Math.max(0, 1 - t / 0.9) * 14; x = Math.sin(t * 71) * q; y = Math.cos(t * 83) * q; } g.save(); g.translate(W / 2 + x, H / 2 + y); g.scale(z, z); g.drawImage(f.c, -W / 2, -H / 2, W, H); g.restore(); }
+  if (data) { let m = (t * 1000) % data.ms, f = data.f[0]; for (const x of data.f) if (x.t <= m) f = x; let z = 1, x = 0, y = 0; if (c.move === 'Aproximar') z = 1 + e * 0.22; if (c.move === 'Afastar') z = 1.22 - e * 0.22; if (c.move.startsWith('Ir')) { z = 1.16; x = (c.move.endsWith('direita') ? 0.5 - e : e - 0.5) * W * 0.15; } if (c.move === 'Subir') { z = 1.16; y = (e - 0.5) * H * 0.15; } if (c.move === 'Tremer') { z = 1.06; const q = Math.max(0, 1 - t / 0.9) * 14; x = Math.sin(t * 71) * q; y = Math.cos(t * 83) * q; } g.save(); g.translate(W / 2 + x, H / 2 + y); g.scale(z, z); if (data.work.cam?.on) { g.translate(-W / 2, -H / 2); shoot(g, f.c, data.work, Math.floor(m * data.work.fps / 1000), W, H, false); } else g.drawImage(f.c, -W / 2, -H / 2, W, H); g.restore(); }
   else { g.fillStyle = '#e4eef3'; g.fillRect(0, 0, W, H); g.fillStyle = '#221d33'; g.textAlign = 'center'; g.font = `900 ${W * 0.045}px system-ui`; g.fillText('Corte ' + (i + 1), W / 2, H * 0.45); g.font = `500 ${W * 0.028}px system-ui`; g.fillText(c.action || c.shot, W / 2, H * 0.53, W * 0.9); }
   if (c.dialog && P.subs !== false) { const z = Math.round(Math.min(W, H) * 0.052); g.font = `800 ${z}px system-ui`; g.textAlign = 'center'; g.lineJoin = 'round'; const lines = ['']; for (const w of c.dialog.split(/\s+/)) { const n = (lines.at(-1) + ' ' + w).trim(); if (g.measureText(n).width > W * 0.86) lines.push(w); else lines[lines.length - 1] = n; } lines.forEach((l, n) => { const y = H * 0.93 - (lines.length - 1 - n) * z * 1.25; g.lineWidth = z * 0.26; g.strokeStyle = '#221d33'; g.strokeText(l, W / 2, y); g.fillStyle = '#fff'; g.fillText(l, W / 2, y); }); }
 }

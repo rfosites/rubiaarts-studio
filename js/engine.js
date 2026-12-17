@@ -21,8 +21,8 @@ export const BRUSHES = {
 };
 
 const tips = new Map();
-function tip(kind, color) {
-  const key = kind + color; if (tips.has(key)) return tips.get(key);
+function tip(kind, color, soft = 0) { // soft: 0 borda dura, 1 borda esfumada (só na tinta lisa)
+  const key = kind + color + soft; if (tips.has(key)) return tips.get(key);
   if (tips.size > 40) tips.clear();
   const n = 128, out = [];
   const variants = kind === 'grain' || kind === 'bristle' || kind === 'water' ? 4 : 1;
@@ -31,7 +31,7 @@ function tip(kind, color) {
     const hairs = Array.from({ length: 46 }, () => { const a = Math.random() * 6.3, q = Math.sqrt(Math.random()) * 0.9; return [Math.cos(a) * q, Math.sin(a) * q, 0.05 + Math.random() * 0.13]; });
     for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
       const u = (x + 0.5) / n * 2 - 1, w = (y + 0.5) / n * 2 - 1, q = Math.hypot(u, w); let a = 0;
-      if (kind === 'round') a = clamp((1 - q) * 14, 0, 1);
+      if (kind === 'round') a = clamp((1 - q) * (14 - 12.5 * soft), 0, 1);
       else if (kind === 'soft') a = q < 1 ? (1 - q * q) ** 2 : 0;
       else if (kind === 'grain') a = q < 1 ? clamp((1 - q) * 4, 0, 1) * (Math.random() > 0.42 ? 0.35 + Math.random() * 0.65 : 0) : 0;
       else if (kind === 'water') a = q < 1 ? clamp((1 - q) * 6, 0, 1) * (0.55 + 0.45 * q ** 4) * (0.8 + Math.random() * 0.2) : 0;
@@ -49,19 +49,25 @@ export function newWork({ type = 'draw', name = 'Sem título', w = 1920, h = 108
   return { id: Date.now().toString(36) + id(), type, name, w, h, fps, paper, layers: layers || (type === 'anim' ? [newLayer('Fundo', { fixed: true }), newLayer('Animação')] : [newLayer('Esboço'), newLayer('Desenho')]), frames: [{ id: id(), hold: 1 }], cells: {}, thumb: '', created: Date.now(), updated: Date.now() };
 }
 
+// Em qual célula (desenho guardado) fica uma camada num quadro.
+export const keyOf = (work, fr, L) => (L.fixed || work.type === 'draw' ? 'fixo' : L.same?.[fr.id] || fr.id) + '.' + L.id;
+const META = ['layers', 'frames', 'fps', 'paper', 'audio', 'cam', 'range']; // o que entra no Desfazer além dos desenhos
+const png = (c) => new Promise((ok, no) => c.toBlob((b) => (b ? ok(b) : no(new Error('Faltou memória para guardar o desenho.'))), 'image/png'));
+
 export class Doc {
   constructor(work) {
     this.work = work; this.w = work.w; this.h = work.h; this.frame = 0; this.layer = work.layers.length - 1;
     this.mem = new Map(); // chave -> { c: canvas, v: versão, saved: versão salva, t: último uso }
     this.comp = mk(this.w, this.h); this.buf = mk(this.w, this.h); this.strokeC = mk(this.w, this.h); this.tmp = mk(this.w, this.h);
     this.g = Object.fromEntries(['comp', 'buf', 'strokeC', 'tmp'].map((k) => [k, this[k].getContext('2d')]));
-    this.undoL = []; this.redoL = []; this.live = null; this.float = null; this.clock = 0;
+    this.undoL = []; this.redoL = []; this.sess = id(); this.n = 0; this.savedH = new Set(); this.base = this.metaOf(); this.rev = new Map(); this.solo = null; this.live = null; this.float = null; this.clock = 0;
     this.maxCells = clamp(Math.floor(420e6 / (this.w * this.h * 4)), 14, 90);
     this.onChange = () => {};
   }
   get full() { return { x: 0, y: 0, w: this.w, h: this.h }; }
   get L() { return this.work.layers[this.layer]; }
-  key(f = this.frame, l = this.layer) { const L = this.work.layers[l]; return (L.fixed || this.work.type === 'draw' ? 'fixo' : this.work.frames[f].id) + '.' + L.id; }
+  // L.same: { quadro: quadro de origem }. Um quadro ligado mostra o mesmo desenho do outro (exposição própria de cada camada).
+  key(f = this.frame, l = this.layer) { return keyOf(this.work, this.work.frames[f], this.work.layers[l]); }
 
   // ---------- células (uma camada em um quadro) ----------
   peek(key) { const m = this.mem.get(key); if (m) m.t = ++this.clock; return m?.c || null; }
@@ -83,16 +89,20 @@ export class Doc {
     const old = [...this.mem].filter(([k, m]) => m.v === m.saved && !keep.has(k)).sort((a, b) => a[1].t - b[1].t);
     for (const [k] of old.slice(0, this.mem.size - this.maxCells)) this.mem.delete(k);
   }
-  touch(key) { const m = this.mem.get(key); if (m) m.v++; this.onChange(key); }
+  touch(key) { const m = this.mem.get(key); if (m) m.v++; this.rev.set(key, (this.rev.get(key) || 0) + 1); this.onChange(key); }
+  // Assinatura da aparência de um quadro: se não mudou, a imagem pronta (miniatura, reprodução) continua valendo.
+  sig(f) { return this.work.paper + this.work.layers.map((L, l) => { const k = this.key(f, l); return [k, this.rev.get(k) || 0, L.visible, L.opacity, L.blend, L.clip, !!L.ref]; }).join(); }
 
   // ---------- composição ----------
-  paint(g, f, r, { live = false, moving = false } = {}) {
+  // out: imagem final (sem as camadas de referência). only: filtro de camadas.
+  paint(g, f, r, { live = false, moving = false, out = false, only = null } = {}) {
     let base = null, t = this.g.tmp;
     this.work.layers.forEach((L, i) => {
       const cur = live && f === this.frame && i === this.layer && (this.live || this.float);
       const src = cur ? this.buf : this.peek(this.key(f, i));
-      if (!L.clip || !i) base = L.visible ? src : null;
-      if (!L.visible || !src || (moving && L.fixed)) return;
+      const on = L.visible && !(out && L.ref);
+      if (!L.clip || !i) base = on ? src : null;
+      if (!on || !src || (moving && L.fixed) || (only && !only(L)) || (live && this.solo && L.id !== this.solo)) return;
       let s = src;
       if (L.clip && i) {
         if (!base) return;
@@ -110,8 +120,8 @@ export class Doc {
     const x = Math.max(0, Math.floor(r.x)), y = Math.max(0, Math.floor(r.y)), x1 = Math.min(this.w, Math.ceil(r.x + r.w)), y1 = Math.min(this.h, Math.ceil(r.y + r.h));
     return x1 > x && y1 > y ? { x, y, w: x1 - x, h: y1 - y } : null;
   }
-  async render(f, { w = this.w, paper = true, moving = false } = {}) {
-    await this.ensure(f); const full = mk(this.w, this.h); this.paint(full.getContext('2d'), f, this.full, { moving });
+  async render(f, { w = this.w, paper = true, moving = false, out = false, only = null } = {}) {
+    await this.ensure(f); const full = mk(this.w, this.h); this.paint(full.getContext('2d'), f, this.full, { moving, out, only });
     const k = w / this.w, c = mk(w, this.h * k), g = c.getContext('2d'); g.imageSmoothingQuality = 'high';
     if (paper && this.work.paper !== 'none') { g.fillStyle = this.work.paper; g.fillRect(0, 0, c.width, c.height); }
     g.drawImage(full, 0, 0, c.width, c.height); return c;
@@ -121,7 +131,7 @@ export class Doc {
   begin(o, p) { // o: { brush, color, size, opacity, erase, mirror, shape }
     const key = this.key(); this.own(key);
     const b = BRUSHES[o.brush];
-    this.live = { ...o, b, key, last: p, start: p, dist: 0, r: null, todo: [], opacity: o.opacity * (b.opacity || 1), tip: b.tip === 'ink' ? null : tip(b.tip, o.color) };
+    this.live = { ...o, b, key, last: p, start: p, dist: 0, r: null, todo: [], opacity: o.opacity * (b.opacity || 1), tip: b.tip === 'ink' ? null : tip(b.tip, o.color, b.soft) };
     const g = this.g.buf; g.globalCompositeOperation = 'copy'; g.drawImage(this.peek(key), 0, 0); g.globalCompositeOperation = 'source-over';
     if (!o.shape) { p.mx = p.x; p.my = p.y; this.extend(p, true); }
   }
@@ -214,20 +224,41 @@ export class Doc {
   // ---------- desfazer ----------
   push(key, r = this.full) {
     const c = mk(r.w, r.h), src = this.peek(key); if (src) c.getContext('2d').drawImage(src, -r.x, -r.y);
-    this.entry({ key, r, c, f: this.frame, l: this.L.id, n: r.w * r.h });
+    this.entry({ key, r: { x: r.x, y: r.y, w: r.w, h: r.h }, c, n: r.w * r.h });
   }
-  entry(e) {
-    this.undoL.push(e); this.redoL = [];
-    let n = this.undoL.reduce((a, q) => a + (q.n || 0), 0); while (this.undoL.length > 60 || (n > 75e6 && this.undoL.length > 5)) n -= this.undoL.shift().n || 0;
+  entry(e) { e.id = this.sess + ++this.n; this.undoL.push(e); this.redoL = []; this.trim(); }
+  // Cada etapa é um pedaço de imagem (key, r, c/blob) ou o estado das camadas, quadros, câmera e áudio (meta).
+  get steps() { return [...this.undoL, ...this.redoL]; }
+  trim() {
+    const U = this.undoL, raw = (e) => (e.c ? e.n || 0 : 0), size = (e) => e.blob?.size || e.meta?.length || 0;
+    let px = U.reduce((a, e) => a + raw(e), 0), kb = U.reduce((a, e) => a + size(e), 0);
+    for (const e of U) { if (px <= 75e6) break; if (e.c && e.blob) { px -= raw(e); e.c = null; } } // já está guardada: sai da memória e volta quando precisar
+    while (U.length > 300 || ((px > 75e6 || kb > 150e6) && U.length > 5)) { const e = U.shift(); px -= raw(e); kb -= size(e); }
   }
-  async step(from, to) {
-    const e = from.pop(); if (!e) return false;
-    if (e.undo) { await (from === this.undoL ? e.undo() : e.redo()); to.push(e); return e; }
-    await this.load(e.key); const c = this.own(e.key), cur = mk(e.r.w, e.r.h), g = c.getContext('2d'); cur.getContext('2d').drawImage(c, -e.r.x, -e.r.y);
-    g.clearRect(e.r.x, e.r.y, e.r.w, e.r.h); g.drawImage(e.c, e.r.x, e.r.y); to.push({ ...e, c: cur }); this.touch(e.key); return e;
+  metaOf() { const o = {}; for (const k of META) if (this.work[k] !== undefined) o[k] = this.work[k]; return JSON.stringify(o); }
+  setMeta(s) {
+    const o = JSON.parse(s), lid = this.L?.id, fid = this.work.frames[this.frame]?.id; for (const k of META) if (k in o) this.work[k] = o[k]; else delete this.work[k]; this.base = s;
+    const l = this.work.layers.findIndex((L) => L.id === lid), f = this.work.frames.findIndex((x) => x.id === fid); this.layer = l < 0 ? clamp(this.layer, 0, this.work.layers.length - 1) : l; this.frame = f < 0 ? clamp(this.frame, 0, this.work.frames.length - 1) : f;
   }
-  undo() { return this.step(this.undoL, this.redoL); }
-  redo() { return this.step(this.redoL, this.undoL); }
+  // Transforma em etapa do Desfazer o que mudou nas camadas, quadros, câmera ou áudio desde a última vez.
+  commit() { const now = this.metaOf(); if (now === this.base) return false; const before = this.base; this.base = now; this.entry({ meta: before }); return true; }
+  step(back) { return (this.stepping = (this.stepping || Promise.resolve()).then(() => this.doStep(back))); }
+  async doStep(back) {
+    const from = back ? this.undoL : this.redoL, to = back ? this.redoL : this.undoL, e = from.at(-1); if (!e) return false;
+    if (e.meta != null) { from.pop(); to.push({ id: this.sess + ++this.n, meta: this.metaOf() }); this.setMeta(e.meta); return e; }
+    await this.load(e.key); const old = e.c || await createImageBitmap(e.blob); if (from.at(-1) !== e) return false; // daqui em diante sem esperas: o salvamento nunca vê a troca pela metade
+    from.pop(); const c = this.own(e.key), cur = mk(e.r.w, e.r.h), g = c.getContext('2d'); cur.getContext('2d').drawImage(c, -e.r.x, -e.r.y);
+    g.clearRect(e.r.x, e.r.y, e.r.w, e.r.h); g.drawImage(old, e.r.x, e.r.y); to.push({ id: this.sess + ++this.n, key: e.key, r: e.r, n: e.n, c: cur }); this.touch(e.key); return e;
+  }
+  undo() { return this.step(true); }
+  redo() { return this.step(false); }
+  // Traz as etapas guardadas na última vez.
+  async loadHistory() {
+    let rows; try { rows = await db.range('hist', this.work.id + '/'); } catch (e) { console.warn(e); return; }
+    const by = new Map(rows.map((r) => [r.id.slice(this.work.id.length + 1), r])), head = by.get('head'); by.delete('head'); this.savedH = new Set(by.keys()); if (!head) return;
+    const near = (l) => { const o = []; for (let i = l.length - 1; i >= 0; i--) { const r = by.get(l[i]); if (!r || (r.meta == null && !r.blob)) break; o.unshift({ id: l[i], meta: r.meta, key: r.key, r: r.r, blob: r.blob, saved: true }); } return o; };
+    this.undoL = near(head.undo); this.redoL = near(head.redo); if (head.base !== this.base) { this.undoL.push({ id: this.sess + ++this.n, meta: head.base }); this.redoL = []; } // o trabalho mudou por fora deste editor
+  }
 
   // ---------- balde: lê o que está visível e pinta na camada atual ----------
   fill(px, py, color, tol = 40, grow = 2) {
@@ -279,25 +310,35 @@ export class Doc {
   }
 
   // ---------- salvar ----------
-  async calm() { while (this.live) await new Promise((r) => setTimeout(r, 120)); } // nunca salva no meio de um traço
+  async calm() { while (this.live || this.liq) await new Promise((r) => setTimeout(r, 120)); } // nunca salva no meio de um traço
   async flush(thumb = true) {
-    if (this.saving) { await this.saving; } // um salvamento de cada vez
-    this.saving = (async () => {
-      for (const [k, m] of [...this.mem]) if (m.v !== m.saved) {
-        await this.calm();
-        const v = m.v, blob = await new Promise((ok) => m.c.toBlob(ok, 'image/png'));
-        await db.put('cells', { id: this.work.id + '/' + k, work: this.work.id, blob }); this.work.cells[k] = 1; m.saved = v;
-      }
-      await db.put('works', this.work); // o desenho já está seguro; a miniatura vem depois
-      await this.calm(); if (thumb) { const c = await this.render(0, { w: Math.min(360, 360 * this.w / this.h) }); this.work.thumb = c.toDataURL('image/jpeg', 0.82); }
-      this.work.updated = Date.now(); await db.put('works', this.work); this.evict();
-    })();
-    try { await this.saving; } finally { this.saving = null; }
+    while (this.saving) await this.saving.catch(() => {}); // um salvamento de cada vez
+    this.saving = this.write(thumb); try { await this.saving; } finally { this.saving = null; }
   }
-  // Apaga do tablet o que sobrou de camadas e quadros excluídos.
+  // Desenhos, estrutura e histórico vão juntos numa transação: depois de uma queda, o Desfazer combina com o que está na folha.
+  async write(thumb) {
+    const dirty = () => [...this.mem].filter(([, m]) => m.v !== m.saved), W = this.work, pre = W.id + '/';
+    for (let i = 0; i < 400; i++) { // adianta um por um o que for muito, para não pesar a memória
+      const e = this.steps.find((x) => x.c && !x.blob), d = dirty().filter(([, m]) => m.enc?.v !== m.v); if (!e && d.length < 3) break; await this.calm();
+      if (e) e.blob = await png(e.c); else { const m = d[0][1], v = m.v, blob = await png(m.c); m.enc = { v, blob }; }
+    }
+    await this.calm(); // retrato do momento: daqui até o Promise.all nada espera
+    const cells = dirty().map(([k, m]) => ({ k, m, v: m.v, p: m.enc?.v === m.v ? m.enc.blob : png(m.c) })), news = this.steps.filter((e) => !e.saved).map((e) => ({ e, p: e.meta != null ? null : e.blob || png(e.c) }));
+    for (const c of cells) W.cells[c.k] = 1; W.updated = Date.now(); const work = JSON.parse(JSON.stringify(W)), ids = new Set(this.steps.map((e) => e.id)), head = { id: pre + 'head', undo: this.undoL.map((e) => e.id), redo: this.redoL.map((e) => e.id), base: this.metaOf() };
+    if (head.base !== this.base) { head.base = this.base; Object.assign(work, JSON.parse(this.base)); } // mudança ainda no meio do gesto: entra no próximo salvamento
+    await Promise.all([...cells, ...news].map(async (x) => { x.blob = await x.p; }));
+    const hist = news.map(({ e, blob }) => (e.meta != null ? { id: pre + e.id, meta: e.meta } : { id: pre + e.id, key: e.key, r: e.r, blob }));
+    await db.putAll({ cells: cells.map((c) => ({ id: pre + c.k, work: W.id, blob: c.blob })), works: [work], hist: [...hist, head] }, { hist: [...this.savedH].filter((i) => !ids.has(i)).map((i) => pre + i) });
+    for (const c of cells) { c.m.saved = c.v; c.m.enc = null; } for (const { e, blob } of news) { e.saved = true; if (blob) e.blob = blob; } this.savedH = ids; this.trim();
+    await this.calm(); if (thumb) { const c = await this.render(0, { w: Math.min(360, 360 * this.w / this.h), out: true }); W.thumb = c.toDataURL('image/jpeg', 0.82); const now = await db.get('works', W.id); if (now) await db.put('works', { ...now, thumb: W.thumb }); }
+    this.evict();
+  }
+  // Apaga do tablet o que sobrou de camadas, quadros e áudios excluídos que o Desfazer também não usa mais.
   async purge() {
-    const ok = new Set(); this.work.layers.forEach((L) => { ok.add('fixo.' + L.id); this.work.frames.forEach((f) => ok.add(f.id + '.' + L.id)); });
-    for (const k of Object.keys(this.work.cells)) if (!ok.has(k)) { delete this.work.cells[k]; await db.del('cells', this.work.id + '/' + k); }
+    const metas = [this.base, ...this.steps.filter((e) => e.meta != null).map((e) => e.meta)], ok = new Set(this.steps.map((e) => e.key).filter(Boolean));
+    for (const s of metas) { const o = JSON.parse(s), w = { type: this.work.type }; o.layers.forEach((L) => o.frames.forEach((f) => { ok.add(keyOf(w, f, L)); ok.add('fixo.' + L.id); ok.add(f.id + '.' + L.id); })); }
+    const cells = Object.keys(this.work.cells).filter((k) => !ok.has(k)), media = (this.work.media || []).filter((m) => !metas.some((s) => s.includes('"' + m + '"')));
+    if (cells.length || media.length) { for (const k of cells) delete this.work.cells[k]; if (media.length) this.work.media = this.work.media.filter((m) => !media.includes(m)); await db.putAll({ works: [this.work] }, { cells: cells.map((k) => this.work.id + '/' + k), media }); }
   }
 }
 // ---------- tamanho ----------
@@ -316,9 +357,10 @@ export async function resizeWork(work, w, h, scale, onStep) {
     const im = await createImageBitmap(rec.blob), c = mk(w, h), g = c.getContext('2d'); g.imageSmoothingQuality = 'high'; g.drawImage(im, Math.round((w - dw) / 2), Math.round((h - dh) / 2), dw, dh); im.close();
     const blob = await new Promise((ok) => c.toBlob(ok, 'image/png')); if (!blob) throw new Error('Faltou memória.'); out.push({ ...rec, blob });
   }
+  await db.delRange('hist', work.id + '/'); // as etapas guardadas são do tamanho antigo
   await db.putAll({ cells: out, works: [{ ...work, w, h, updated: Date.now() }] }); // tudo de uma vez: ou muda inteiro, ou nada muda
 }
-export async function deleteWork(w) { for (const k of Object.keys(w.cells)) await db.del('cells', w.id + '/' + k); await db.del('works', w.id); }
+export async function deleteWork(w) { for (const k of Object.keys(w.cells)) await db.del('cells', w.id + '/' + k); for (const m of w.media || []) await db.del('media', m); await db.delRange('hist', w.id + '/'); await db.del('works', w.id); }
 
 function box(xs, ys, m) { const x = Math.min(...xs) - m, y = Math.min(...ys) - m; return { x, y, w: Math.max(...xs) + m - x, h: Math.max(...ys) + m - y }; }
 function union(a, b) { const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y); return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y }; }
