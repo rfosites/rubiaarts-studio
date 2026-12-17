@@ -196,3 +196,70 @@ export function motion3Segments(l) {
   for (let i = 1; i < l.length; i++) { const a = l[i - 1], b = l[i], d = (b[0] - a[0]) / 3; if (a[2] === 's') seg.push(1, a[0] + d, a[1], b[0] - d, b[1], b[0], b[1]); else if (a[2] === 'c') seg.push(2, b[0], b[1]); else seg.push(0, b[0], b[1]); }
   return seg;
 }
+
+// ---------- copiar parâmetros de uma camada para outra (ex.: olho esquerdo -> direito) ----------
+// Parâmetros de direção: no espelho, "para a esquerda" vira "para a direita" (o valor inverte).
+export const DIR_PARAMS = /^Param(AngleX|AngleZ|BodyAngleX|BodyAngleZ|EyeBallX|BodyX|HairSide|BustX)/;
+// ParamEyeLOpen <-> ParamEyeROpen, ...Left <-> ...Right. Só troca se o outro existir.
+export function sideSwap(id, has) {
+  const s = id.replace(/Left|Right/g, (x) => (x === 'Left' ? 'Right' : 'Left')).replace(/(?<=[a-z0-9])([LR])(?=[A-Z_]|$)/g, (x) => (x === 'L' ? 'R' : 'L'));
+  return s !== id && has(s) ? s : id;
+}
+const restOf = (o) => (o.type === 'warp' ? warpRest(o) : o.verts);
+function boxOf(r) { let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity; for (let i = 0; i < r.length; i += 2) { x0 = Math.min(x0, r[i]); x1 = Math.max(x1, r[i]); y0 = Math.min(y0, r[i + 1]); y1 = Math.max(y1, r[i + 1]); } return { x0, y0, w: x1 - x0 || 1, h: y1 - y0 || 1 }; }
+// Para cada ponto do destino: os pontos da origem mais perto do mesmo lugar relativo (caixa normalizada),
+// com pesos pelo inverso da distância. Assim funciona entre malhas de tamanhos e quantidades de pontos diferentes.
+function resampler(src, dst, mirror) {
+  const a = restOf(src), b = restOf(dst), A = boxOf(a), B = boxOf(b), n = a.length / 2, out = [];
+  for (let i = 0; i < b.length; i += 2) {
+    let u = (b[i] - B.x0) / B.w; const v = (b[i + 1] - B.y0) / B.h; if (mirror) u = 1 - u;
+    const x = A.x0 + u * A.w, y = A.y0 + v * A.h, near = [];
+    for (let j = 0; j < n; j++) { const d = Math.hypot((a[j * 2] - x) / A.w, (a[j * 2 + 1] - y) / A.h); near.push([d, j]); }
+    near.sort((p, q) => p[0] - q[0]); const top = near.slice(0, 4);
+    if (top[0][0] < 1e-6) out.push([[top[0][1], 1]]); else { const w = top.map(([d, j]) => [j, 1 / d ** 2]), s = w.reduce((t, [, q]) => t + q, 0); out.push(w.map(([j, q]) => [j, q / s])); }
+  }
+  return { map: out, sx: B.w / A.w, sy: B.h / A.h };
+}
+// Converte uma forma da origem para o destino (mesmo tipo de objeto).
+function convertForm(src, dst, f, R, mirror) {
+  if (!f) return emptyForm(dst);
+  if (dst.type === 'rot') { const g = structuredClone(f); if (mirror) { g.a = -(g.a || 0); g.x = -(g.x || 0); } return g; }
+  const g = emptyForm(dst), sx = R.sx * (mirror ? -1 : 1);
+  if (f.d) for (let i = 0; i < R.map.length; i++) { let dx = 0, dy = 0; for (const [j, w] of R.map[i]) { dx += (f.d[j * 2] || 0) * w; dy += (f.d[j * 2 + 1] || 0) * w; } g.d[i * 2] = dx * sx; g.d[i * 2 + 1] = dy * R.sy; }
+  for (const k of ['op', 'z']) if (k in f) g[k] = f[k];
+  for (const k of ['mc', 'sc']) if (f[k]) g[k] = [...f[k]];
+  if (f.t) { const t = { ...f.t }; t.x = (t.x || 0) * sx; t.y = (t.y || 0) * R.sy; if (mirror) { t.r = -(t.r || 0); t.kx = -(t.kx || 0); t.ky = -(t.ky || 0); } if (!isIdT(t)) g.t = t; }
+  return g;
+}
+const kindOf = (o) => (o.type === 'rot' ? 'rot' : 'shape');
+// Copia as chaves de src para dst. opts: { params: [ids] (null = todos), mirror, replace (padrão true) }.
+// No espelho: troca lado (L/R) do parâmetro e inverte os de direção, para o movimento ir para o lado certo.
+// Devolve quantos parâmetros foram copiados. Nunca mexe em src.
+export function transferKeys(model, src, dst, { params = null, mirror = false } = {}) {
+  if (src === dst && !mirror) return 0; if (kindOf(src) !== kindOf(dst)) throw new Error('Só dá para colar entre peças do mesmo tipo (malha/grade com malha/grade, rotação com rotação).');
+  const P = new Map(model.params.map((p) => [p.id, p])), has = (id) => P.has(id), R = dst.type === 'rot' ? null : resampler(src, dst, mirror);
+  const want = (id) => !params || params.includes(id), map = (id) => (mirror ? sideSwap(id, has) : id), flip = (id) => mirror && DIR_PARAMS.test(id);
+  const flipAt = (p, v) => p.def - (v - p.def);
+  let n = 0;
+  for (const [pid, k] of Object.entries(src.keys)) {
+    if (!want(pid) || !P.has(pid)) continue; const q = map(pid), p = P.get(q) || P.get(pid);
+    let rows = k.at.map((v, i) => [flip(pid) ? flipAt(p, v) : v, convertForm(src, dst, k.forms[i], R, mirror)]).filter(([v]) => v >= p.min - 1e-9 && v <= p.max + 1e-9).sort((a, b) => a[0] - b[0]);
+    if (!rows.length) continue; dst.keys[q] = { at: rows.map((r) => r[0]), forms: rows.map((r) => r[1]) }; n++;
+  }
+  for (const c of Object.values(src.combo || {})) {
+    if (!want(c.a) && !want(c.b)) continue; const a = map(c.a), b = map(c.b), pa = P.get(a), pb = P.get(b); if (!pa || !pb) continue;
+    const ax = c.ax.map((v) => (flip(c.a) ? flipAt(pa, v) : v)), bx = c.bx.map((v) => (flip(c.b) ? flipAt(pb, v) : v));
+    const ia = ax.map((v, i) => i).sort((i, j) => ax[i] - ax[j]), ib = bx.map((v, i) => i).sort((i, j) => bx[i] - bx[j]), forms = [];
+    for (const j of ib) for (const i of ia) forms.push(convertForm(src, dst, c.forms[j * c.ax.length + i], R, mirror));
+    (dst.combo ||= {})[a + '|' + b] = { a, b, ax: ia.map((i) => ax[i]), bx: ib.map((j) => bx[j]), forms };
+  }
+  return n;
+}
+// Deformador espelhado: cópia do outro lado do modelo, com as chaves espelhadas.
+export function mirrorDeformer(model, d) {
+  const c = structuredClone(d); c.id = 'd-' + Math.random().toString(36).slice(2, 10); c.name = (d.name.match(/esquerd|direit/i) ? d.name.replace(/esquerd/i, '§').replace(/direit/i, 'esquerd').replace('§', 'direit') : d.name + ' (espelho)'); c.keys = {}; c.combo = {};
+  if (d.pivot) c.pivot = [model.w - d.pivot[0], d.pivot[1]];
+  if (d.type === 'warp') c.rect = { ...d.rect, x: model.w - d.rect.x - d.rect.w };
+  else { c.x = model.w - d.x; c.dir = Math.PI - (d.dir ?? -Math.PI / 2); }
+  model.deformers.push(c); transferKeys(model, d, c, { mirror: true }); return c;
+}

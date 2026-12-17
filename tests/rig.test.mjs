@@ -3,6 +3,7 @@
 // Copy/Paste Form com transformação, vinculação sem perda e ida e volta de salvar/carregar (JSON).
 import * as E from '../js/rig/engine.js';
 import * as A from '../js/rig/advanced.js';
+import * as X from '../js/rig/expressions.js';
 
 let fails = 0;
 const ok = (c, m) => { console.log((c ? 'PASS ' : 'FAIL ') + m); if (!c) fails++; };
@@ -71,5 +72,38 @@ const run = (m, v) => { const ev = new E.Evaluator(m); return ev.run({ ...ev.def
   const back = JSON.parse(JSON.stringify(m)), v = { ParamX: 0.7, ParamY: 0.4 };
   ok(JSON.stringify(Array.from(run(m, v))) === JSON.stringify(Array.from(run(back, v))), 'salvar e recarregar: mesma forma em qualquer valor');
   ok(back.params.find((p) => p.id === 'ParamX').link && back.meshes[0].combo, 'vinculação e grade 2D salvas');
+}
+
+// ---------- Copiar parâmetros entre camadas (olho -> olho) com espelho inteligente ----------
+{
+  const m = E.newModel('t', 400, 400);
+  const L = E.newMesh('olho L', 'tx', [50, 100, 110, 100, 50, 140, 110, 140, 80, 120], [0, 1, 4, 1, 3, 4, 3, 2, 4, 2, 0, 4]);
+  const Rr = E.newMesh('olho R', 'tx', [280, 100, 380, 100, 280, 160, 380, 160], [0, 1, 2, 1, 3, 2]); // maior e com outra malha
+  m.meshes.push(L, Rr);
+  m.params.push(E.newParam('ParamEyeLOpen', 'Olho E', 0, 1, 1), E.newParam('ParamEyeROpen', 'Olho D', 0, 1, 1), E.newParam('ParamAngleX', 'X', -30, 30, 0));
+  const PL = E.findParam(m, 'ParamEyeLOpen'), PX = E.findParam(m, 'ParamAngleX');
+  const f0 = E.addKey(L, PL, 0); for (let i = 0; i < 5; i++) f0.d[i * 2 + 1] = i < 2 ? 20 : 0; // fecha: topo desce 20
+  E.addKey(L, PL, 1);
+  const fx = E.addKey(L, PX, 30); for (let i = 0; i < 5; i++) fx.d[i * 2] = 10; fx.t = { ...E.T0(), r: 5 }; E.addKey(L, PX, 0);
+  const before = JSON.stringify(L.keys);
+  const n = A.transferKeys(m, L, Rr, { mirror: true });
+  ok(n === 2 && Rr.keys.ParamEyeROpen && !Rr.keys.ParamEyeLOpen, 'espelho: parâmetro L vira R');
+  const k = Rr.keys.ParamEyeROpen, top = k.forms[k.at.indexOf(0)];
+  ok(near(top.d[1], 20 * 60 / 40, 1e-6) && near(top.d[5], 0, 1e-6), 'malha diferente: topo fecha proporcional ao tamanho (20 → 30)');
+  const kx = Rr.keys.ParamAngleX; ok(kx.at.includes(-30) && near(kx.forms[kx.at.indexOf(-30)].d[0], -10 * 100 / 60, 1e-6) && near(kx.forms[kx.at.indexOf(-30)].t.r, -5), 'direção: chave de +30 vai para -30, movimento e giro invertidos');
+  ok(JSON.stringify(L.keys) === before, 'origem não muda');
+  const S = E.newMesh('cópia', 'tx', [50, 100, 110, 100, 50, 140, 110, 140, 80, 120], [0, 1, 4]); m.meshes.push(S);
+  A.transferKeys(m, L, S, { params: ['ParamEyeLOpen'] });
+  ok(S.keys.ParamEyeLOpen && !S.keys.ParamAngleX && near(S.keys.ParamEyeLOpen.forms[0].d[1], 20), 'só os parâmetros escolhidos, sem espelho: igual');
+  let err = ''; try { const rot = E.newRot('r', 0, 0); A.transferKeys(m, L, rot); } catch (e) { err = e.message; } ok(!!err, 'tipos incompatíveis: avisa em vez de estragar');
+}
+// ---------- Expressões: partes que ficam com a câmera ----------
+{
+  const m = E.newModel('t', 100, 100); m.params.push(E.newParam('ParamMouthForm', 'B', -1, 1, 0), E.newParam('ParamBrowLY', 'S', -1, 1, 0));
+  const e = X.addExpression(m, 'Feliz', '😊', [{ param: 'ParamMouthForm', v: 1, mode: 'set' }, { param: 'ParamBrowLY', v: 1, mode: 'set' }]); e.track = ['boca'];
+  const st = new X.ExpressionState(), P = new Map(m.params.map((p) => [p.id, p])); st.on(e); st.w.get(e.id).w = 1;
+  const a = { ParamMouthForm: -0.3, ParamBrowLY: 0 }; st.apply(m, P, a, { live: true }); ok(a.ParamMouthForm === -0.3 && a.ParamBrowLY === 1, 'câmera ligada: boca segue o rosto, sobrancelha segue a expressão');
+  const b = { ParamMouthForm: -0.3, ParamBrowLY: 0 }; st.apply(m, P, b, { live: false }); ok(b.ParamMouthForm === 1, 'sem câmera: expressão inteira');
+  const c = { ParamMouthForm: 0, ParamBrowLY: 0 }; st.apply(m, P, c, { k: 0.5 }); ok(near(c.ParamBrowLY, 0.5), 'força geral das expressões');
 }
 console.log(fails ? `\n${fails} falha(s)` : '\nTodos os testes passaram.'); process.exitCode = fails ? 1 : 0;

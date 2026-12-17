@@ -31,6 +31,16 @@ export const LIBRARY = [
   ['Língua para fora', '😛', [S('ParamTongue', 1), S('ParamMouthOpenY', 0.4, 'add'), S('ParamMouthForm', 0.5)]],
 ];
 
+// Partes do rosto que podem continuar com a câmera mesmo com a expressão ligada (e.track).
+export const TRACK_GROUPS = {
+  cabeca: ['Cabeça e corpo', /^Param(Angle|BodyAngle|Body)/],
+  olhos: ['Olhos (abrir e piscar)', /^ParamEye[LR](Open|Smile)/],
+  olhar: ['Olhar (pupilas)', /^ParamEyeBall/],
+  sobrancelhas: ['Sobrancelhas', /^ParamBrow/],
+  boca: ['Boca', /^Param(Mouth|Jaw|[AIUEO]$|Tongue)/],
+};
+export const tracked = (e, pid) => (e.track || []).some((g) => TRACK_GROUPS[g]?.[1].test(pid));
+
 let n = 0;
 // Cria a expressão e o parâmetro exclusivo dela (EXP_...). Devolve a expressão.
 export function addExpression(model, name, icon = '🙂', set = []) {
@@ -81,13 +91,14 @@ export class ExpressionState {
     }
   }
   // Aplica nos valores (no lugar). Ordem: prioridade baixa primeiro; "substituir" das altas vence.
-  apply(model, params, values) {
+  // opt.live: a câmera está vendo o rosto (as partes em e.track ficam com ela); opt.k: força geral.
+  apply(model, params, values, opt = {}) {
     const list = model.expressions.filter((e) => this.w.has(e.id)).sort((a, b) => (a.priority || 0) - (b.priority || 0));
     for (const e of list) {
-      const s = this.w.get(e.id), w = clamp(s.w * (e.intensity ?? 1) * (s.k ?? 1), 0, 2);
+      const s = this.w.get(e.id), w = clamp(s.w * (e.intensity ?? 1) * (s.k ?? 1) * (opt.k ?? 1), 0, 2);
       values[e.param] = clamp(Math.max(values[e.param] ?? 0, w), 0, 1);
       for (const st of e.set) {
-        const p = params.get(st.param); if (!p) continue; const v = values[st.param] ?? p.def;
+        const p = params.get(st.param); if (!p || (opt.live && tracked(e, st.param))) continue; const v = values[st.param] ?? p.def;
         const out = st.mode === 'add' ? v + st.v * w : st.mode === 'mul' ? v * (1 + (st.v - 1) * w) : v + (st.v - v) * Math.min(1, w);
         values[st.param] = clamp(out, p.min, p.max);
       }

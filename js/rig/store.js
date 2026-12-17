@@ -9,7 +9,16 @@ export const texKey = (mid, tid) => `rigtex:${mid}:${tid}`;
 const MAX_SIDE = 4096;
 
 export async function listModels() { return (await db.all('avatars')).filter((a) => a.type === 'rig').sort((a, b) => (b.updated || 0) - (a.updated || 0)); }
-export async function saveModel(m) { m.updated = Date.now(); await db.put('avatars', m); }
+const sync = 'BroadcastChannel' in self ? new BroadcastChannel('kemono-rig') : null;
+export const onStudio = (f) => sync?.addEventListener('message', (m) => m.data?.from === 'studio' && f(m.data));
+// Salva e avisa o Estúdio (outra aba) para pegar as expressões e o modelo atualizados.
+export async function saveModel(m) { m.updated = Date.now(); await db.put('avatars', m); sync?.postMessage({ from: 'rig', id: m.id }); }
+// Ajustes que o Estúdio fez nas expressões (nome, ícone, tecla, tempos...) entram no modelo aberto.
+export function mergeStudio(m, d) {
+  if (!m || d.id !== m.id) return false; m.present = d.present;
+  for (const x of d.expressions) { const e = m.expressions.find((y) => y.id === x.id); if (e) Object.assign(e, x); }
+  return true;
+}
 export async function loadTextures(m) {
   const out = new Map();
   await Promise.all(m.textures.map(async (t) => { const r = await db.get('media', texKey(m.id, t.id)); if (r) out.set(t.id, await createImageBitmap(r.blob, { premultiplyAlpha: 'none' })); }));

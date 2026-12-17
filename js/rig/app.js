@@ -551,6 +551,7 @@ function props(o) {
     const has = Object.keys(o.keys).length;
     box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Grade'), ...[2, 3, 4, 5].map((n) => el('button', { pressed: o.cols === n, disabled: !!has, onclick: () => { snap(); o.cols = o.rows = n; rebuild(); right(); changed(); } }, `${n}x${n}`))), has ? el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px' }, 'A grade só muda antes de criar chaves.') : null);
   } else box.append(el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:8px' }, 'Pivô redondo: arraste para mudar a junta. Ponta: com um parâmetro ativo, gire; sem parâmetro, muda o tamanho da alça.'));
+  box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Parâmetros'), el('button', { disabled: !Object.keys(o.keys).length, onclick: () => transferDialog(o) }, 'Copiar para outras camadas…'), !isMesh(o) ? el('button', { onclick: () => { snap(); const c = A.mirrorDeformer(M, o); sel = [c.id]; afterEdit('Deformador duplicado do outro lado, com as chaves espelhadas.'); } }, 'Duplicar espelhado') : null));
   box.append(el('div', { className: 'row', css: 'margin-top:10px' }, el('button', { onclick: wrapWarp }, icon('curve'), 'Envolver em curva'), el('button', { onclick: () => { tool = 'rot'; ui(); } }, icon('bone'), 'Rotação'), el('button', { className: 'danger', label: 'Apagar', onclick: async () => { if (await confirmBox('Apagar ' + o.name + '?', isMesh(o) ? 'A peça sai do modelo. Dá para desfazer.' : 'O que estava dentro passa para o nível de cima. Dá para desfazer.')) removeObj(o); } }, icon('trash'))));
   return box;
 }
@@ -852,10 +853,15 @@ function motionsBlock() {
 async function exportMenu() {
   const k = await ask('Exportar', (c) => [el('div', { css: 'display:grid;gap:8px;margin-top:12px' },
     el('button', { onclick: () => c('zip') }, 'Cópia do modelo (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Tudo: peças, malhas, chaves, expressões e física. Abre de novo aqui, em outro tablet.')),
+    el('button', { onclick: () => c('cubism') }, 'Pacote VTube Studio / Cubism (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Física, nomes, expressões, movimentos, PSD com camadas e imagens. O .moc3 é feito no Cubism Editor (veja o LEIA-ME).')),
     el('button', { onclick: () => c('parts') }, 'Peças separadas (.zip de PNGs)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, sel.length ? 'Só as peças escolhidas' : 'Todas as peças, cada uma com o nome da camada')),
     el('button', { onclick: () => c('png') }, 'Imagem PNG sem fundo', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'A pose de agora, no tamanho original')),
     el('button', { onclick: () => c('cancel') }, 'Fechar')), el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:10px' }, 'O formato .moc3 do Live2D é fechado e não pode ser gerado por outros programas. As expressões saem em .exp3.json (no painel de cada uma), com os mesmos IDs de parâmetro.')]);
   if (k === 'zip') { await saveNow(); const b = busy('Montando o arquivo…'); try { const blob = await S.exportZip(M); b.done(); await deliver(blob, slug(M.name) + '.rig.zip'); } catch (e) { b.done(); toast(e.message, 6000); } }
+  if (k === 'cubism') {
+    await saveNow(); const b = busy('Montando o pacote…');
+    try { const { exportCubism } = await import('./cubism.js'), r = await exportCubism(M, motion3); b.done(); await deliver(r.blob, slug(M.name) + '-vtubestudio.zip'); toast('Pacote pronto. Falta só o .moc3, que o Cubism Editor gera: veja o LEIA-ME dentro do zip.', 8000); } catch (e) { b.done(); console.error(e); toast(e.message, 6000); }
+  }
   if (k === 'parts') { const { zipSync } = await import('../../vendor/fflate.js'), files = {}, want = sel.length ? new Set(sel) : null; for (const x of M.meshes) { if (want && !want.has(x.id)) continue; const r = await db.get('media', S.texKey(M.id, x.tex)); if (r) { let n = slug(x.name) + '.png', i = 2; while (files[n]) n = slug(x.name) + '-' + i++ + '.png'; files[n] = new Uint8Array(await r.blob.arrayBuffer()); } } return deliver(new Blob([zipSync(files, { level: 0 })], { type: 'application/zip' }), slug(M.name) + '-pecas.zip'); }
   if (k === 'png') { const c = document.createElement('canvas'), k2 = Math.min(1, 4096 / Math.max(M.w, M.h)); c.width = M.w * k2; c.height = M.h * k2; const r = new RigRenderer(c); for (const [id, bmp] of await S.loadTextures(M)) { r.setTexture(id, bmp); bmp.close(); } r.draw(ev.run(shown), [k2, 0, 0, k2, 0, 0]); const blob = await new Promise((ok) => c.toBlob(ok, 'image/png')); r.destroy(); await deliver(blob, slug(M.name) + '.png'); }
 }
@@ -875,6 +881,7 @@ addEventListener('keydown', (e) => {
 });
 addEventListener('keyup', (e) => { if (e.key === ' ') space = false; });
 addEventListener('pagehide', () => { if (M) S.saveModel(M); });
+S.onStudio((d) => { if (S.mergeStudio(M, d)) { ui(); changed(); } });
 document.addEventListener('visibilitychange', () => { if (document.hidden && M) saveNow(); });
 
 // ---------- início ----------
@@ -912,6 +919,23 @@ function keyBlock(p) {
   for (const c of cs) box.append(el('div', { className: 'row', css: 'margin-top:6px;font-size:12.5px' }, el('b', {}, `4 cantos: ${P(c.a)?.name} × ${P(c.b)?.name}`), el('span', { className: 'soft' }, `${c.ax.length}×${c.bx.length} pontos`),
     el('button', { onclick: () => { values[c.a] = P(c.a).max; values[c.b] = P(c.b).max; right(); } }, 'Ir a um canto'), el('button', { className: 'danger', onclick: async () => { if (!(await confirmBox('Apagar a combinação?', 'Tira as correções dos 4 cantos desta peça. As chaves de cada parâmetro ficam.'))) return; snap(); delete o.combo[c.a + '|' + c.b]; afterEdit('Combinação apagada.'); } }, 'Apagar')));
   return box;
+}
+// Copiar parâmetros desta camada para outras (ex.: olho esquerdo -> direito), adaptando à malha de destino.
+async function transferDialog(o) {
+  const pids = [...new Set([...Object.keys(o.keys), ...Object.values(o.combo || {}).flatMap((c) => [c.a, c.b])])].filter((id) => P(id));
+  const kind = (x) => (x.type === 'rot' ? 'rot' : 'shape'), dests = [...M.meshes, ...M.deformers].filter((x) => x !== o && kind(x) === kind(o));
+  if (!dests.length) return toast('Não há outra camada do mesmo tipo para receber.');
+  const pick = new Set(pids), to = new Set(); let mirror = /esq|left|\bL\b/i.test(o.name) || /dir|right|\bR\b/i.test(o.name);
+  const list = (items, set, name) => el('div', { css: 'max-height:28dvh;overflow:auto;margin-top:6px' }, items.map((x) => el('label', { css: 'display:flex;gap:8px;align-items:center;padding:4px 0;font-weight:700' }, el('input', { type: 'checkbox', checked: set.has(x.id ?? x), onchange: (e) => (e.target.checked ? set.add(x.id ?? x) : set.delete(x.id ?? x)) }), name(x))));
+  const ok = await ask('Copiar parâmetros de ' + o.name, (c) => [
+    el('h3', {}, 'Parâmetros'), list(pids, pick, (id) => P(id).name + (o.keys[id] ? ` (${o.keys[id].at.length} chaves)` : ' (grade 2D)')),
+    el('h3', {}, 'Para'), list(dests, to, (x) => x.name),
+    el('label', { css: 'display:flex;gap:8px;align-items:center;margin-top:8px;font-weight:700' }, el('input', { type: 'checkbox', checked: mirror, onchange: (e) => { mirror = e.target.checked; } }), 'Espelhar (troca esquerda/direita e inverte a direção do movimento)'),
+    el('p', { className: 'soft', css: 'font-size:12px' }, 'As chaves desses parâmetros no destino são substituídas. A malha de destino pode ter outro tamanho e outra quantidade de pontos: o movimento é adaptado. Dá para desfazer.'),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Copiar'), el('button', { onclick: () => c(false) }, 'Cancelar'))]);
+  if (!ok || !pick.size || !to.size) return;
+  snap(); let n = 0; try { for (const id of to) n += A.transferKeys(M, o, obj(id), { params: [...pick], mirror }); } catch (e) { return toast(e.message, 5000); }
+  afterEdit(`Copiado: ${n} parâmetro(s) em ${to.size} camada(s)${mirror ? ', espelhado' : ''}.`);
 }
 function afterEdit(msg) { rebuild(); right(); left(); opts(); changed(); if (msg) toast(msg); }
 function pasteDo(p, o) {

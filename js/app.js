@@ -52,6 +52,7 @@ function saveAvatar(now) {
   clearTimeout(saveT); const av = avatar;
   const run = async () => {
     if (av.rec.type === 'char') av.rec.thumb = portrait(av).toDataURL('image/png');
+    if (av.rec.type === 'rig') { const cur = await db.get('avatars', av.rec.id).catch(() => null); if (cur && (cur.updated || 0) > (av.rec.updated || 0)) { cur.view = av.rec.view; return db.put('avatars', cur).catch((e) => console.error(e)); } }
     try { await db.put('avatars', av.rec); } catch (e) { console.error(e); toast('O tablet está sem espaço para salvar.'); }
   };
   if (now) return run(); saveT = setTimeout(run, 500);
@@ -70,15 +71,98 @@ async function importModel(files) {
 
 // ---------- emoções ----------
 const EMOTIONS = [['feliz', 'Feliz'], ['amor', 'Amor'], ['surpresa', 'Surpresa'], ['piscadinha', 'Piscadinha'], ['vergonha', 'Vergonha'], ['triste', 'Triste'], ['brava', 'Brava']];
+let exEdit = false;
+const isRig = () => avatar?.rec.type === 'rig' && avatar.list_;
 function renderEmotions() {
   const face = isChar() ? avatar : new Character({ config: DEFAULT_CONFIG });
-  $('#emotions').replaceChildren(...EMOTIONS.map(([id, name]) => {
+  const drawn = EMOTIONS.map(([id, name]) => {
     const keep = face.p; const c = document.createElement('canvas'); c.width = 116; c.height = 100;
     const g = c.getContext('2d'); g.scale(0.235, 0.235); g.translate(-253, -375); face.p = { ...NEUTRAL, emotion: id, emo: 1 }; face.draw(g); face.p = keep;
     return el('button', { onclick: () => react(id), pressed: false }, c, name);
-  }), ...(avatar?.expressions || []).map((n) => el('button', { onclick: () => avatar.expression(n), css: 'min-height:40px' }, n)),
+  });
+  if (isRig()) return $('#emotions').replaceChildren(...rigExpressionButtons(), ...(avatar.rec.present?.drawn ? drawn : []));
+  $('#emotions').replaceChildren(...drawn, ...(avatar?.expressions || []).map((n) => el('button', { onclick: () => avatar.expression(n), css: 'min-height:40px' }, n)),
   ...(avatar?.expressions?.length ? [el('button', { onclick: () => avatar.clearExpression(), css: 'min-height:40px' }, 'Normal')] : []),
   ...(avatar?.motions || []).slice(0, 20).map((m) => el('button', { onclick: () => avatar.motion(m), css: 'min-height:40px;word-break:break-all' }, m.name.slice(-12))));
+}
+// Expressões do rig: as mesmas do editor de Rigging (mesmo registro no banco), na ordem e visibilidade da apresentação.
+function rigExpressionButtons() {
+  const rec = avatar.rec, P = (rec.present ||= {}), list = avatar.list_(exEdit), hidden = new Set(P.hidden || []);
+  const btn = (e, i) => {
+    const b = el('button', { className: 'expr', pressed: avatar.isOn(e), css: `min-height:58px;${hidden.has(e.id) ? 'opacity:.45' : ''}`, label: e.name + (e.key ? ` (tecla ${e.key})` : ''),
+      onclick: () => (exEdit ? editExpression(e) : (avatar.toggleExpr(e), syncPressed())) },
+    el('b', { css: 'font-size:26px;line-height:1.2' }, e.icon || '🙂'), el('span', { css: 'padding:0 3px;overflow-wrap:anywhere' }, e.name), e.key ? el('small', { css: 'opacity:.6' }, e.key) : null); b.dataset.id = e.id;
+    if (!exEdit) return b;
+    const mv = (d) => { const ids = avatar.list_(true).map((x) => x.id), j = ids.indexOf(e.id), k = j + d; if (k < 0 || k >= ids.length) return; [ids[j], ids[k]] = [ids[k], ids[j]]; P.order = ids; savePresent(); };
+    const hide = () => { P.hidden = hidden.has(e.id) ? [...hidden].filter((x) => x !== e.id) : [...hidden, e.id]; savePresent(); };
+    return el('div', { css: 'display:flex;flex-direction:column;gap:2px;flex:none' }, b, el('div', { css: 'display:flex;gap:2px' },
+      el('button', { label: 'Subir', onclick: () => mv(-1), disabled: i === 0, css: 'width:24px;height:28px;padding:0;font-size:12px' }, '↑'),
+      el('button', { label: 'Descer', onclick: () => mv(1), disabled: i === list.length - 1, css: 'width:24px;height:28px;padding:0;font-size:12px' }, '↓'),
+      el('button', { label: hidden.has(e.id) ? 'Mostrar na lista' : 'Esconder da lista (não apaga do rig)', onclick: hide, css: 'width:24px;height:28px;padding:0;font-size:12px' }, hidden.has(e.id) ? '🙈' : '👁')));
+  };
+  if (!rec.expressions.length) return [el('p', { css: 'font-size:11px;width:76px;text-align:center' }, 'Crie expressões no Rigging e elas aparecem aqui.')];
+  return [...list.map(btn), el('button', { className: 'expr-neutral', css: 'min-height:44px', onclick: () => { avatar.clearExpression(); syncPressed(); } }, el('b', { css: 'font-size:22px' }, '😐'), 'Neutro'),
+    el('button', { css: 'min-height:40px', pressed: exEdit, onclick: () => { exEdit = !exEdit; renderEmotions(); } }, exEdit ? '✓ Pronto' : '✎ Editar'),
+    exEdit ? el('button', { css: 'min-height:40px', onclick: presentSettings }, '⚙ Mistura') : null].filter(Boolean);
+}
+function syncPressed() { if (!isRig()) return; for (const b of $('#emotions').querySelectorAll('button.expr')) { const e = avatar.rec.expressions.find((x) => x.id === b.dataset.id); if (e) b.setAttribute('aria-pressed', avatar.isOn(e)); } }
+setInterval(syncPressed, 250); // expressões com duração desligam sozinhas
+const rigSync = 'BroadcastChannel' in self ? new BroadcastChannel('kemono-rig') : null;
+async function savePresent(redraw = true) {
+  let rec = avatar.rec; const cur = await db.get('avatars', rec.id).catch(() => null);
+  if (cur && (cur.updated || 0) > (rec.updated || 0)) { // o Rigging salvou depois: junta sem perder o trabalho de lá
+    cur.present = rec.present; cur.view = rec.view; for (const e of rec.expressions) { const x = cur.expressions.find((y) => y.id === e.id); if (x) for (const k of ['name', 'icon', 'intensity', 'fadeIn', 'fadeOut', 'ease', 'key', 'hold', 'track']) x[k] = e[k]; }
+    if (avatar.sameArt(cur)) avatar.swap(cur); rec = cur;
+  }
+  rec.updated = Date.now();
+  try { await db.put('avatars', rec); } catch (e) { console.error(e); toast('O tablet está sem espaço para salvar.'); }
+  rigSync?.postMessage({ from: 'studio', id: rec.id, expressions: rec.expressions.map(({ id, name, icon, intensity, fadeIn, fadeOut, ease, key, hold, priority, track }) => ({ id, name, icon, intensity, fadeIn, fadeOut, ease, key, hold, priority, track })), present: rec.present });
+  if (redraw) renderEmotions();
+}
+// Mudou no editor de Rigging (outra aba ou ao voltar para cá): pega o registro novo do banco.
+async function pullRig(id) {
+  if (!isRig() || (id && id !== avatar.rec.id)) return; const rec = await db.get('avatars', avatar.rec.id); if (!rec || (rec.updated || 0) <= (avatar.rec.updated || 0)) return;
+  rec.view = avatar.rec.view; if (avatar.sameArt(rec)) { avatar.swap(rec); renderEmotions(); } else useAvatar(rec, true);
+}
+rigSync?.addEventListener('message', (m) => m.data?.from === 'rig' && pullRig(m.data.id));
+addEventListener('focus', () => pullRig()); document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && pullRig());
+// Teclas de atalho das expressões
+addEventListener('keydown', (k) => {
+  if (!isRig() || k.ctrlKey || k.metaKey || k.altKey || /INPUT|TEXTAREA|SELECT/.test(document.activeElement?.tagName) || document.querySelector('dialog[open]')) return;
+  const key = k.key.length === 1 ? k.key.toLowerCase() : k.key;
+  if (avatar.rec.present?.neutralKey && key === avatar.rec.present.neutralKey) { avatar.clearExpression(); syncPressed(); return k.preventDefault(); }
+  const e = avatar.list_(false).find((x) => x.key && x.key === key); if (e) { k.preventDefault(); avatar.toggleExpr(e); syncPressed(); }
+});
+const EXP_EASES = { suave: 'Suave', linear: 'Constante', entra: 'Começa devagar', sai: 'Termina devagar', elastica: 'Elástica' };
+const TRACKS = { cabeca: 'Cabeça e corpo', olhos: 'Olhos (abrir e piscar)', olhar: 'Olhar (pupilas)', sobrancelhas: 'Sobrancelhas', boca: 'Boca' };
+async function editExpression(e) {
+  const num = (k, lab, min, max, step, unit = '') => { const i = el('input', { type: 'range', min, max, step, value: e[k] ?? 0 }), o = el('output', {}, (+i.value).toFixed(2) + unit); i.oninput = () => { e[k] = +i.value; o.textContent = (+i.value).toFixed(2) + unit; }; return el('label', { className: 'set' }, lab, i, o); };
+  const name = el('input', { type: 'text', value: e.name, oninput: () => { if (name.value.trim()) e.name = name.value.trim(); } });
+  const ico = el('input', { type: 'text', value: e.icon || '', maxLength: 4, css: 'width:70px;font-size:22px;text-align:center', oninput: () => { e.icon = ico.value.trim() || '🙂'; } });
+  const keyB = el('button', { onclick: () => { keyB.textContent = 'Aperte uma tecla…'; const f = (k) => { k.preventDefault(); k.stopPropagation(); removeEventListener('keydown', f, true); if (k.key === 'Escape') { keyB.textContent = e.key || 'Nenhuma'; return; } if (k.key === 'Backspace' || k.key === 'Delete') e.key = ''; else { const key = k.key.length === 1 ? k.key.toLowerCase() : k.key; for (const x of avatar.rec.expressions) if (x !== e && x.key === key) x.key = ''; e.key = key; } keyB.textContent = e.key || 'Nenhuma'; }; addEventListener('keydown', f, true); } }, e.key || 'Nenhuma');
+  const ease = el('select', { onchange: () => { e.ease = ease.value; } }, ...Object.entries(EXP_EASES).map(([k, v]) => el('option', { value: k, selected: (e.ease || 'suave') === k }, v)));
+  const tr = Object.entries(TRACKS).map(([k, v]) => el('label', { className: 'set' }, v, el('input', { type: 'checkbox', checked: (e.track || []).includes(k), onchange: (ev) => { e.track = ev.target.checked ? [...new Set([...(e.track || []), k])] : (e.track || []).filter((x) => x !== k); } })));
+  await ask('Expressão: ' + e.name, (c) => [
+    el('p', { css: 'font-size:13px;opacity:.75' }, 'Estes ajustes ficam no próprio modelo: o Rigging vê as mesmas mudanças.'),
+    el('label', { className: 'set' }, 'Nome', name), el('label', { className: 'set' }, 'Ícone (emoji)', ico),
+    num('intensity', 'Intensidade', 0, 1.5, 0.05), num('fadeIn', 'Entrada (s)', 0, 3, 0.05), num('fadeOut', 'Saída (s)', 0, 3, 0.05), num('hold', 'Duração (s, 0 = fica ligada)', 0, 20, 0.5),
+    el('label', { className: 'set' }, 'Transição', ease), el('label', { className: 'set' }, 'Tecla de atalho', keyB),
+    el('h3', {}, 'Com a câmera ligada, continuam seguindo o rosto:'), ...tr,
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Pronto'))]);
+  savePresent();
+}
+async function presentSettings() {
+  const P = avatar.rec.present ||= {};
+  const k = el('input', { type: 'range', min: 0, max: 1.5, step: 0.05, value: P.exprK ?? 1 }), ko = el('output', {}, (+k.value).toFixed(2)); k.oninput = () => { P.exprK = +k.value; ko.textContent = (+k.value).toFixed(2); };
+  const nk = el('button', { onclick: () => { nk.textContent = 'Aperte uma tecla…'; const f = (ev) => { ev.preventDefault(); ev.stopPropagation(); removeEventListener('keydown', f, true); P.neutralKey = ev.key === 'Escape' || ev.key === 'Backspace' ? '' : ev.key.length === 1 ? ev.key.toLowerCase() : ev.key; nk.textContent = P.neutralKey || 'Nenhuma'; }; addEventListener('keydown', f, true); } }, P.neutralKey || 'Nenhuma');
+  await ask('Expressões na apresentação', (c) => [
+    el('label', { className: 'set' }, 'Força de todas as expressões', k, ko),
+    el('label', { className: 'set' }, 'Uma de cada vez (ligar uma desliga as outras)', el('input', { type: 'checkbox', checked: !!P.single, onchange: (ev) => { P.single = ev.target.checked; } })),
+    el('label', { className: 'set' }, 'Mostrar também as reações desenhadas', el('input', { type: 'checkbox', checked: !!P.drawn, onchange: (ev) => { P.drawn = ev.target.checked; } })),
+    el('label', { className: 'set' }, 'Tecla do Neutro', nk),
+    el('p', { css: 'font-size:13px;opacity:.75' }, 'Sem "uma de cada vez", você pode ligar várias juntas e elas se combinam. Parâmetros marcados como "câmera" ou "manual" no Rigging seguem essa prioridade.'),
+    el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(true) }, 'Pronto'))]);
+  savePresent();
 }
 function react(id) { emotion = id; emo = 0; emoUntil = performance.now() + 3200; burst(id); }
 
@@ -105,7 +189,7 @@ function nextPose(dt) {
     const on = performance.now() < emoUntil; emo = clamp(emo + (on ? dt * 6 : -dt * 5), 0, 1);
     if (!on && emo === 0) emotion = null;
   }
-  show.emotion = emotion; show.emo = emo;
+  show.emotion = emotion; show.emo = emo; show.cam = live;
   return { ...show };
 }
 
@@ -222,7 +306,7 @@ async function saveVideo({ blob, mime, duration }) {
   openVideo(v); if (panel === 'videos') renderPanel();
 }
 const stamp = (t) => { const d = new Date(t), z = (n) => String(n).padStart(2, '0'); return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}-${z(d.getHours())}h${z(d.getMinutes())}m${z(d.getSeconds())}`; };
-import { download as save, isNative } from './ui.js';
+import { download as save, isNative, ask } from './ui.js';
 function download(blob, name) { save(blob, name); }
 function openVideo(v) {
   const d = $('#player'), vid = d.querySelector('video'), name = `kemono-studio-${stamp(v.created)}.${v.mime.includes('mp4') ? 'mp4' : 'webm'}`, file = new File([v.blob], name, { type: v.mime });
@@ -367,3 +451,4 @@ boot().catch((e) => { console.error(e); toast('O app não abriu direito: ' + e.m
 
 // Usado só nos testes.
 window.__vt = { get avatar() { return avatar; }, cam, show, settings, react, importModel };
+window.__studio = { avatar: () => avatar }; // gancho de teste

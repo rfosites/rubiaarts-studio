@@ -55,3 +55,15 @@ Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simu
 
 ## Não possível
 - ❌ Gerar `.moc3` / `.cmo3` (formatos fechados do Live2D).
+
+## Apresentação VTuber + exportação VTube Studio (Prompt 1)
+- [x] Expressões do Rigging aparecem sozinhas no Estúdio (mesmo registro, sem cópia), com ícone, tecla, liga/desliga, Neutro
+- [x] Modo Editar no Estúdio: nome, ícone, intensidade, entrada/saída, duração, transição, tecla, reordenar, esconder (não apaga do rig)
+- [x] Combinar várias ou "uma de cada vez"; força geral; tecla do Neutro
+- [x] Com câmera: por expressão, escolher quais partes (cabeça, olhos, olhar, sobrancelhas, boca) seguem o rosto
+- [x] Sincronização Rig ↔ Estúdio (BroadcastChannel + ao voltar para a aba), sem perder edições dos dois lados
+- [x] Copiar parâmetros entre camadas (todos ou escolhidos, várias de destino), adaptando à malha de destino; espelho troca L/R e inverte direção (AngleX/Z, BodyAngleX/Z, EyeBallX...) incluindo transformação e grades 2D
+- [x] Duplicar deformador espelhado
+- [x] Pacote VTube Studio/Cubism: physics3, cdi3, exp3, motion3, model3, PSD com camadas, texturas, ícone, LEIA-ME
+- [ ] .moc3: formato binário fechado da Live2D; só o Cubism Editor gera (documentado no LEIA-ME, sem arquivo falso)
+- Testes: tests/rig.test.mjs (transferKeys, track, força) + navegador (Estúdio, sync, pacote validado, PSD 8BPS)

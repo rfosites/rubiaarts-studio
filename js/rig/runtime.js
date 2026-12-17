@@ -66,7 +66,7 @@ export class RigRuntime {
     if (inp.voice) this.lipsync(v, inp.voice, dt);
     // expressões e física
     const keep = {}; for (const p of m.params) if (p.prio === 'tracking' && pose) keep[p.id] = v[p.id]; else if (p.prio === 'manual' && inp.base && p.id in inp.base) keep[p.id] = inp.base[p.id];
-    this.expr.update(m, dt); this.expr.apply(m, params, v); Object.assign(v, keep); // prioridades por parâmetro
+    this.expr.update(m, dt); this.expr.apply(m, params, v, { live: inp.live ?? !!pose, k: m.present?.exprK ?? 1 }); Object.assign(v, keep); // prioridades por parâmetro
     if (inp.physics !== false) this.phys.step(m, params, v, dt);
     this.values = v; return this.ev.run(v);
   }
@@ -100,13 +100,27 @@ export class RigAvatar {
   }
   expression(name) { const e = this.rec.expressions.find((x) => x.name === name); if (e) this.rt.expr.toggle(e); }
   clearExpression() { this.rt.expr.clear(); }
+  // Lista da apresentação: as MESMAS expressões do rig (sem cópia), na ordem e visibilidade salvas em rec.present.
+  list_(all) {
+    const P = this.rec.present || {}, order = P.order || [], pos = (e) => { const i = order.indexOf(e.id); return i < 0 ? 1e6 + this.rec.expressions.indexOf(e) : i; };
+    return [...this.rec.expressions].sort((a, b) => pos(a) - pos(b)).filter((e) => all || !(P.hidden || []).includes(e.id));
+  }
+  toggleExpr(e) {
+    if (this.rt.expr.active(e)) return this.rt.expr.off(e);
+    if (this.rec.present?.single) for (const x of this.rec.expressions) if (x !== e) this.rt.expr.off(x);
+    this.rt.expr.on(e);
+  }
+  isOn(e) { return this.rt.expr.active(e); }
+  // O modelo mudou no editor: troca os dados mantendo as expressões ligadas. Imagens novas pedem recarga completa.
+  sameArt(rec) { return JSON.stringify(rec.textures.map((t) => [t.id, t.w, t.h])) === JSON.stringify(this.rec.textures.map((t) => [t.id, t.w, t.h])) && (rec.texRev || 0) === (this.rec.texRev || 0); }
+  swap(rec) { const ex = this.rt.expr; this.rec = rec; this.rt = new RigRuntime(rec); this.rt.expr = ex; this.expressions = rec.expressions.map((e) => e.name); }
   motion() {}
   update(dt, pose) {
     if (pose.emotion !== this.emo) {
       this.emo = pose.emotion; const e = this.emo && EMO[this.emo]?.map((n) => this.rec.expressions.find((x) => x.name === n)).find(Boolean);
       if (e) this.rt.expr.on(e, { hold: 1.6 });
     }
-    this.list = this.rt.frame(dt, { pose: { ...pose, present: true } });
+    this.list = this.rt.frame(dt, { pose: { ...pose, present: true }, live: !!pose.cam });
   }
   draw(ctx, w, h, t) {
     this.gl.resize(w, h); const m = this.rec, k = Math.min(h / m.h, w / m.w) * 0.95 * t.scale;
