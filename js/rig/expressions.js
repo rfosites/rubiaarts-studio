@@ -53,6 +53,7 @@ export function addExpression(model, name, icon = '🙂', set = []) {
 export function duplicateExpression(model, e) {
   const c = addExpression(model, e.name + ' (cópia)', e.icon, e.set);
   Object.assign(c, { intensity: e.intensity, fadeIn: e.fadeIn, fadeOut: e.fadeOut, ease: e.ease, priority: e.priority, hold: e.hold, sound: e.sound, color: e.color });
+  if (e.over) c.over = JSON.parse(JSON.stringify(e.over).replaceAll(JSON.stringify(e.param), JSON.stringify(c.param)));
   // copia as malhas exclusivas: chaves no parâmetro da original passam para o da cópia
   for (const o of [...model.meshes, ...model.deformers]) if (o.keys[e.param]) o.keys[c.param] = structuredClone(o.keys[e.param]);
   return c;

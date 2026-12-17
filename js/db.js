@@ -1,7 +1,7 @@
 // Armazenamento local (IndexedDB): personagens, modelos Live2D e vídeos gravados.
 const DB_NAME = 'vtuber-estudio';
-const DB_VER = 2;
-const STORES = ['avatars', 'videos', 'works', 'cells', 'projects', 'media'];
+const DB_VER = 3;
+const STORES = ['avatars', 'videos', 'works', 'cells', 'projects', 'media', 'hist'];
 
 let dbPromise = null;
 
@@ -42,6 +42,9 @@ export const db = {
     for (const [s, l] of Object.entries(map)) for (const v of l) t.objectStore(s).put(v);
     await new Promise((ok, no) => { t.oncomplete = ok; t.onerror = t.onabort = () => no(t.error); });
   },
+  range: (store, prefix) => tx(store, 'readonly', (s) => s.getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
+  delRange: (store, prefix) => tx(store, 'readwrite', (s) => s.delete(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
+  batch: (store, puts, dels) => tx(store, 'readwrite', (s) => { for (const v of puts) s.put(v); for (const id of dels) s.delete(id); }),
   del: (store, id) => tx(store, 'readwrite', (s) => s.delete(id)),
 };
 

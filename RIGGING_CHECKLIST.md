@@ -68,3 +68,12 @@ Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simu
 - [x] Pacote VTube Studio/Cubism: physics3, cdi3, exp3, motion3, model3, PSD com camadas, texturas, ícone, LEIA-ME
 - [ ] .moc3: formato binário fechado da Live2D; só o Cubism Editor gera (documentado no LEIA-ME, sem arquivo falso)
 - Testes: tests/rig.test.mjs (transferKeys, track, força) + navegador (Estúdio, sync, pacote validado, PSD 8BPS)
+
+## Prompt mestre: Partes 6 (parcial), 7 e 8
+- [x] Expressão isolada: editar dentro dela guarda só as diferenças; a personagem base não muda (tests/camadas.test.mjs)
+- [x] Aparências (roupa, penteado, acessório) no mesmo rig, com troca de imagem; aparecem no Estúdio
+- [x] Opacidade global e por parâmetro
+- [x] Contorno claro: causa era a cor da textura sem alfa pré-multiplicado (medido antes/depois no navegador)
+- [x] Bordas cortadas (queixo, laterais): a malha automática deixava pixels de fora; agora a cobertura é garantida (tests/malha.test.mjs). Personagens antigas: botão "Recuperar bordas cortadas"
+- [x] Desfazer/Refazer do rig continua depois de fechar e reabrir
+- [ ] Não testado em tablet com caneta nem com personagem real importada de PSD

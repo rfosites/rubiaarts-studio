@@ -95,7 +95,9 @@ O QUE NÃO DÁ PARA CONVERTER (limitação real, não erro):
   Só o Cubism Editor gera .moc3. Renomear outro arquivo para .moc3 NÃO funciona e o VTube Studio recusa.
 - Malhas, grades de curva, rotações e chaves de forma do Kemono Studio não entram no .moc3:
   precisam ser refeitas no Cubism Editor (use o PSD e os mesmos IDs de parâmetro).
-- Transformação por keyform, "colar"/glue, skinning, cores Multiply/Screen e grades 2D:
+${[...m.expressions, ...(m.looks || [])].some((x) => x.over) ? `- Mudanças de camada, ordem, opacidade ou imagem dentro de: ${[...m.expressions, ...(m.looks || [])].filter((x) => x.over).map((x) => x.name).join(', ')}.
+  O .exp3.json só muda parâmetros; no projeto do Kemono Studio elas continuam inteiras.
+` : ''}- Transformação por keyform, "colar"/glue, skinning, cores Multiply/Screen e grades 2D:
   o Cubism Editor tem recursos parecidos, mas a montagem é manual.
 
 COMO USAR NO VTUBE STUDIO:

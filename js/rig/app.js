@@ -16,11 +16,16 @@ import * as K from './keywords.js';
 import { rigObject, MOTIONS } from './objrig.js';
 import { perf } from '../perf.js';
 import * as A from './advanced.js';
+import { applyOver, commit, texturesOf, activeLook } from './override.js';
+import { History } from '../history.js';
+import { alphaMask, autoMesh, uncovered } from './mesh.js';
+import { setOpacityKey } from './engine.js';
 import { INTERP, gluePairs, autoSkin, T0, pivotOf, setPivot, ease } from './engine.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
 let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
 let view = { x: 0, y: 0, k: 1 }, mode = 'model', tool = 'sel', sel = [], vsel = new Set(), active = null, editExp = null, curExp = null;
+let H = null, ctx = null; // H: histórico gravado; ctx: expressão ou aparência em edição ({ kind, id, base })
 let undoL = [], redoL = [], autoKey = false, wireAll = false, solo = false, multi = false, meshSub = 'add', bg = 'grid', needThumb = false;
 let protEdge = false, pathOpt = { w: 14, color: '#3a2a3f' }, symEdit = false, formClip = null, kfClip = null;
 const brush = { r: 50, s: 0.7 }, openGroups = new Set(['cabeça', 'olhos', 'boca']);
@@ -39,7 +44,7 @@ const num = (v, d = 2) => (Math.round(v * 10 ** d) / 10 ** d).toString();
 function busy(text) { const b = el('div', { className: 'busy' }, text); document.body.append(b); return { say: (t) => { b.textContent = t; }, done: () => b.remove() }; }
 const field = (label, input) => el('label', { className: 'f' }, label, input);
 function slider(label, v, min, max, step, set, fmt = (x) => num(x)) {
-  const out = el('output', {}, fmt(v)), i = el('input', { type: 'range', min, max, step, value: v, oninput: () => { set(+i.value); stamp++; out.textContent = fmt(+i.value); }, onchange: () => changed() });
+  let held = false; const out = el('output', {}, fmt(v)), i = el('input', { type: 'range', min, max, step, value: v, oninput: () => { if (!held) { held = true; snap(); } set(+i.value); stamp++; out.textContent = fmt(+i.value); }, onchange: () => { held = false; changed(); } });
   return el('label', { className: 'f' }, el('span', { css: 'display:flex;justify-content:space-between' }, label, out), i);
 }
 const select = (opts, v, on) => { const s = el('select', { onchange: () => on(s.value) }, ...opts.map(([k, t]) => el('option', { value: k, selected: k === v }, t))); return s; };
@@ -84,42 +89,75 @@ async function addArtNow(fs) {
 // ---------- abrir ----------
 function normalize(m) {
   m.parts ??= [{ id: 'p-root', name: 'Personagem', parent: null, visible: true, opacity: 1 }]; for (const k of ['meshes', 'deformers', 'physics', 'expressions', 'motions', 'ik', 'textures']) m[k] ??= [];
-  m.lipsync ??= { mode: 'vowel', gain: 1, smooth: 0.5, delay: 0, gate: 0.02, vis: {} }; m.auto ??= { blink: true, breath: true, blinkEvery: 4 }; m.seq ??= []; m.view ??= { x: 0, y: 0, scale: 1 };
+  m.lipsync ??= { mode: 'vowel', gain: 1, smooth: 0.5, delay: 0, gate: 0.02, vis: {} }; m.auto ??= { blink: true, breath: true, blinkEvery: 4 }; m.seq ??= []; m.looks ??= []; m.view ??= { x: 0, y: 0, scale: 1 };
   m.tracking ??= defaultTracking();
   return m;
 }
 async function openModel(id) {
   const b = busy('Abrindo…');
   try {
-    const m = await db.get('avatars', id); if (!m) throw new Error('Personagem não encontrada.');
-    M = normalize(m); if (!R) R = new RigRenderer(gl);
+    let m = await db.get('avatars', id); if (!m) throw new Error('Personagem não encontrada.');
+    const h = await new History(id).load(); let back = false;
+    // o app fechou no meio: a última etapa do histórico é mais nova que o salvamento
+    if (h.savedCur && h.savedAt > (m.updated || 0) + 50) { const r = h.build(h.savedCur); if (r.id === m.id && !h.same(h.savedCur, h.capture(m))) { m = { ...r, thumb: m.thumb, updated: h.savedAt }; back = true; } }
+    H = h; ctx = null; undoL = H.undo; redoL = H.redo; M = normalize(m); H.cur = H.capture(M); if (!R) R = new RigRenderer(gl);
     for (const t of [...R.tex.keys()]) R.dropTexture(t); R.prune([]);
     const tex = await S.loadTextures(M); for (const [tid, bmp] of tex) { R.setTexture(tid, bmp); bmp.close(); }
     if (tex.size < M.textures.length) toast('Algumas imagens desta personagem não estão no tablet.', 6000);
-    ev = new Evaluator(M); rt = new RigRuntime(M); values = ev.defaults(); sel = []; vsel.clear(); active = null; editExp = null; curExp = null; undoL = []; redoL = []; mode = 'model'; tool = 'sel';
+    ev = new Evaluator(M); rt = new RigRuntime(M); values = ev.defaults(); sel = []; vsel.clear(); active = null; editExp = null; curExp = null; mode = 'model'; tool = 'sel';
     $('#lib').hidden = true; $('#ed').hidden = false; document.body.classList.add('editing'); history.replaceState(null, '', 'rig.html?id=' + M.id);
-    resize(); fitView(); ui(); b.done();
+    resize(); fitView(); ui(); b.done(); if (back) { toast('Recuperei a última alteração, que não tinha sido salva.', 5000); changed(); }
   } catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui abrir.', 6000); showLib(); }
 }
-async function closeModel() { await saveNow(); await gcTextures(); M = null; showLib(); }
-async function gcTextures() { const used = new Set(M.meshes.map((x) => x.tex)), gone = M.textures.filter((t) => !used.has(t.id)); for (const t of gone) await db.del('media', S.texKey(M.id, t.id)); if (gone.length) { M.textures = M.textures.filter((t) => used.has(t.id)); await S.saveModel(M); } }
+async function closeModel() { leaveCtx(); await saveNow(); await gcTextures(); await H.flush(); M = null; H = null; showLib(); }
+async function gcTextures() { const used = texturesOf(M); for (const e of [...undoL, ...redoL]) H.each(e, (c, k) => { if (k === 'meshes' || k === 'expressions' || k === 'looks') for (const t of M.textures) if (!used.has(t.id) && c.s.includes(t.id)) used.add(t.id); }); // o que o Desfazer ainda pode trazer de volta fica guardado
+  const gone = M.textures.filter((t) => !used.has(t.id)); for (const t of gone) await db.del('media', S.texKey(M.id, t.id)); if (gone.length) { M.textures = M.textures.filter((t) => used.has(t.id)); await S.saveModel(M); } }
 
 // ---------- salvar e desfazer ----------
 let saveT;
 let stamp = 0;
-function changed() { stamp++; if (!M) return; $('#saved').textContent = 'Salvando…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 1500); }
-async function saveNow() {
-  if (!M) return; clearTimeout(saveT); needThumb = true; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  try { await S.saveModel(M); $('#saved').textContent = 'Salvo'; } catch (e) { console.error(e); $('#saved').textContent = 'Não salvou'; toast('O tablet está sem espaço para salvar.', 6000); }
+const tagNow = () => (ctx ? { kind: ctx.kind, id: ctx.id } : null);
+// O que vai para o banco: a personagem original, com as mudanças da edição atual guardadas só na expressão/aparência.
+const docOf = () => (ctx ? commit(ctx.base, M, ctx.kind, ctx.id) : M);
+let snapE = null;
+function changed() {
+  stamp++; if (!M) return;
+  const now = H.capture(docOf(), tagNow()); // mudança sem snap() antes (campos e botões simples): registra o estado anterior
+  if (!(snapE && undoL[undoL.length - 1] === snapE) && H.cur && !H.same(H.cur, now)) { H.push({ ...H.cur, id: H.cur.id + 'u', tag: tagNow() }); syncTop(); }
+  snapE = null; H.cur = now; H.later();
+  $('#saved').textContent = 'Salvando…'; clearTimeout(saveT); saveT = setTimeout(saveNow, 1500);
 }
-function snap() { undoL.push(JSON.stringify(M)); if (undoL.length > 80) undoL.shift(); redoL = []; syncTop(); }
-function restore(s) { M = normalize(JSON.parse(s)); ev = new Evaluator(M); rt = new RigRuntime(M); R.prune(M.meshes); sel = sel.filter((id) => obj(id)); vsel.clear(); if (curExp) curExp = M.expressions.find((e) => e.id === curExp.id) || null; if (editExp) editExp = M.expressions.find((e) => e.id === editExp.id) || null; for (const p of M.params) values[p.id] ??= p.def; ui(); changed(); }
-function undo() { if (!undoL.length) return; redoL.push(JSON.stringify(M)); restore(undoL.pop()); }
-function redo() { if (!redoL.length) return; undoL.push(JSON.stringify(M)); restore(redoL.pop()); }
+async function saveNow() {
+  if (!M) return; clearTimeout(saveT); needThumb = !ctx; await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+  try { await S.saveModel(docOf()); $('#saved').textContent = 'Salvo'; } catch (e) { console.error(e); $('#saved').textContent = 'Não salvou'; toast('O tablet está sem espaço para salvar.', 6000); }
+}
+function snap() { snapE = { ...(H.cur || H.capture(docOf())), tag: tagNow() }; snapE.id += 's' + ++H.n; H.push(snapE); syncTop(); }
+function restore(e) {
+  const name = M.name; M = normalize({ ...H.build(e), thumb: M.thumb }); ctx = null; editExp = null; H.cur = { ...e }; snapE = null;
+  if (e.tag) enterCtx(e.tag.kind, e.tag.id); else if (active && P(active)?.exp) active = null;
+  missingTex(); ev = new Evaluator(M); rt = new RigRuntime(M); R.prune(M.meshes); sel = sel.filter((id) => obj(id)); vsel.clear(); if (curExp) curExp = M.expressions.find((e) => e.id === curExp.id) || null; for (const p of M.params) values[p.id] ??= p.def; if (ctx && mode !== 'model') mode = 'model'; ui(); changed(); }
+const here = (tag) => { const c = { ...H.capture(docOf()), tag }; return c; };
+function undo() { if (!undoL.length) return; const e = undoL.pop(); redoL.push(here(e.tag)); restore(e); }
+function redo() { if (!redoL.length) return; const e = redoL.pop(); undoL.push(here(e.tag)); restore(e); }
+async function missingTex() { const need = M.textures.filter((t) => !R.tex.has(t.id)); for (const t of need) { const r = await db.get('media', S.texKey(M.id, t.id)); if (!r) continue; const b = await S.decode(r.blob); R.setTexture(t.id, b); b.close(); } if (need.length) stamp++; }
+
+// ---------- edição isolada (expressão ou aparência) ----------
+// A tela passa a mostrar uma cópia de trabalho. Ao sair, só as diferenças vão para a expressão/aparência.
+function enterCtx(kind, id) {
+  const t = (kind === 'exp' ? M.expressions : M.looks).find((x) => x.id === id); if (!t) return false;
+  ctx = { kind, id, base: M }; M = structuredClone(applyOver(M, t.over)); ev = new Evaluator(M); rt = new RigRuntime(M); sel = sel.filter((x) => obj(x)); vsel.clear();
+  if (kind === 'exp') { editExp = M.expressions.find((x) => x.id === id); active = editExp.param; values[editExp.param] = 1; } else active = null;
+  for (const p of M.params) values[p.id] ??= p.def; return true;
+}
+function leaveCtx() {
+  if (!ctx) return; const { kind, id } = ctx; M = docOf(); ctx = null; editExp = null; active = null; ev = new Evaluator(M); rt = new RigRuntime(M); R.prune(M.meshes); sel = sel.filter((x) => obj(x)); vsel.clear();
+  const x = (kind === 'exp' ? M.expressions : M.looks).find((y) => y.id === id); if (kind === 'exp' && x) { curExp = x; values[x.param] = 0; } for (const p of M.params) values[p.id] ??= p.def; stamp++;
+}
+const ctxOf = () => ctx && (ctx.kind === 'exp' ? M.expressions : M.looks).find((x) => x.id === ctx.id);
 function rebuild() { stamp++; ev.rebuild(); rt.rebuild(); }
 
 // ---------- tela ----------
-function resize() { const r = area.getBoundingClientRect(); DPR = Math.min(2, devicePixelRatio || 1); for (const c of [gl, ov]) { c.width = Math.max(1, Math.round(r.width * DPR)); c.height = Math.max(1, Math.round(r.height * DPR)); } }
+function resize() { stamp++; const r = area.getBoundingClientRect(); DPR = Math.min(2, devicePixelRatio || 1); for (const c of [gl, ov]) { c.width = Math.max(1, Math.round(r.width * DPR)); c.height = Math.max(1, Math.round(r.height * DPR)); } }
 function fitView() { const r = area.getBoundingClientRect(), k = Math.min(r.width / M.w, r.height / M.h) * 0.9; view = { k, x: (r.width - M.w * k) / 2, y: (r.height - M.h * k) / 2 }; }
 new ResizeObserver(() => { if (M) resize(); }).observe(area);
 
@@ -131,7 +169,7 @@ function loop(t) {
     const t0 = performance.now(); let same = false;
     if (mode === 'model') { shown = tool === 'mesh' ? ev.defaults() : editExp ? withExp(values, editExp) : values; const key = stamp + '|' + tool + '|' + JSON.stringify(shown) + '|' + view.k + ',' + view.x + ',' + view.y + '|' + solo + sel.join(); same = !drag && key === lastKey && !needThumb; lastKey = key; if (!same) list = ev.run(shown); }
     else { const mo = moPlay && sampleMotion(moPlay.m, (performance.now() - moPlay.t0) / 1000); if (moPlay && !mo) stopMotion(); list = rt.frame(dt, { pose: mode === 'test' && !mo && cam.pose.present ? cam.pose : null, voice: mode === 'test' && !mo ? activeVoice() : null, base: mo || (mode === 'phys' ? values : {}), look: mode === 'expr' ? null : look, physics: mode !== 'expr' && M.auto.physics !== false, auto: mode === 'test' }); shown = rt.values; }
-    if (needThumb) { needThumb = false; const l = ev.run(ev.defaults()), W = gl.width, H = gl.height; R.draw(l, fit(M.w, M.h, W, H, 0.02)); const c = document.createElement('canvas'); c.width = c.height = 240; const k = Math.min(W, H); c.getContext('2d').drawImage(gl, (W - k) / 2, (H - k) / 2, k, k, 0, 0, 240, 240); M.thumb = c.toDataURL('image/webp', 0.8); if (mode === 'model') list = ev.run(shown); }
+    if (needThumb && !ctx) { needThumb = false; const l = ev.run(ev.defaults()), W = gl.width, H = gl.height; R.draw(l, fit(M.w, M.h, W, H, 0.02)); const c = document.createElement('canvas'); c.width = c.height = 240; const k = Math.min(W, H); c.getContext('2d').drawImage(gl, (W - k) / 2, (H - k) / 2, k, k, 0, 0, 240, 240); M.thumb = c.toDataURL('image/webp', 0.8); if (mode === 'model') list = ev.run(shown); }
     const only = solo && mode === 'model' && sel.length ? soloSet() : null;
     if (!same) R.draw(list, [view.k * DPR, 0, 0, view.k * DPR, view.x * DPR, view.y * DPR], { only, dim: 0.25 });
     perf.frame(performance.now() - t0, same);
@@ -474,7 +512,7 @@ function syncTop() {
     el('button', { onclick: exportMenu }, icon('export'), 'Exportar'), el('button', { className: 'primary', onclick: useInStudio }, icon('face'), 'Usar no VTuber'));
 }
 function setMode(k) {
-  if (mode === k) return; mode = k; look = null; if (k !== 'model') { editExp = null; } rt.phys.reset();
+  if (mode === k) return; if (k !== 'model') leaveCtx(); mode = k; look = null; rt.phys.reset();
   if (k !== 'test') { cam.stopCamera(); stopVoice(); }
   $('#area').className = mode === 'test' ? bg : ''; ui();
 }
@@ -492,7 +530,10 @@ function opts() {
   if (mode !== 'model') { o.hidden = true; hint(''); return; }
   toolOpts(o);
   if (['pts', 'brush', 'xf'].includes(tool) && needsKey()) o.prepend(el('span', { css: 'font-size:12.5px;font-weight:800;color:#a3123a' }, '⚠ Valor entre keyforms: nada será gravado.'), el('button', { className: 'primary', onclick: createHere }, 'Criar keyform aqui'));
-  if (editExp) { o.classList.add('banner'); o.prepend(el('b', {}, `${editExp.icon} ${editExp.name}`), el('button', { className: 'primary', onclick: () => { const e = editExp; editExp = null; active = null; values[e.param] = 0; curExp = e; setMode('expr'); } }, icon('check'), 'Concluir')); hint('O que você deformar agora vale só para esta expressão.'); }
+  if (ctx) {
+    const t = ctxOf(), what = ctx.kind === 'exp' ? 'expressão' : 'aparência'; o.classList.add('banner');
+    o.prepend(el('b', {}, `${t.icon || '👗'} ${t.name}`), el('button', { className: 'primary', onclick: () => setMode('expr') }, icon('check'), 'Concluir')); hint(`Tudo o que você mudar agora (forma, camadas, ordem, opacidade, imagens) vale só para esta ${what}.`);
+  }
 }
 const edgeB = () => el('button', { pressed: protEdge, label: 'Proteger bordas: os pontos da borda da peça não se mexem', onclick: () => { protEdge = !protEdge; opts(); } }, '▢ Bordas');
 const symB = () => el('button', { pressed: symEdit, label: 'Edição espelhada: o lado oposto da peça acompanha', onclick: () => { symEdit = !symEdit; opts(); } }, '⇋ Espelhar');
@@ -549,7 +590,8 @@ function props(o) {
     field('Dentro de', select(parents, o.parent || '', (v) => { snap(); if (!reparent(M, o, v || null)) toast('Não dá: isso criaria um ciclo.'); rebuild(); ui(); changed(); })));
   if (isMesh(o)) {
     const masks = (o.mask || []).map((id) => M.meshes.find((x) => x.id === id)?.name).filter(Boolean);
-    box.append(slider('Opacidade', o.opacity, 0, 1, 0.01, (v) => { o.opacity = v; }),
+    box.append(opacityBlock(o),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => swapImage(o) }, icon('copy'), 'Trocar imagem')),
       field('Mistura', select([['normal', 'Normal'], ['multiply', 'Multiplicar'], ['add', 'Somar luz']], o.blend || 'normal', (v) => { snap(); o.blend = v; changed(); })),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Ordem'), el('button', { label: 'Para frente', onclick: () => zMove(o, 1) }, icon('up')), el('button', { label: 'Para trás', onclick: () => zMove(o, -1) }, icon('down')), el('span', { className: 'soft', css: 'font-size:12px' }, 'z ' + Math.round(o.z))),
       el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => pickMask(o) }, 'Recorte: ' + (masks.length ? masks.join(', ').slice(0, 26) : 'nenhum')), masks.length ? el('button', { pressed: !!o.maskInvert, onclick: () => { snap(); o.maskInvert = !o.maskInvert; right(); changed(); } }, 'Inverter') : null),
@@ -559,8 +601,8 @@ function props(o) {
       glueBlock(o), skinBlock(o), hitBlock(o));
   } else if (o.type === 'warp') {
     const has = Object.keys(o.keys).length;
-    box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Grade'), ...[2, 3, 4, 5].map((n) => el('button', { pressed: o.cols === n, disabled: !!has, onclick: () => { snap(); o.cols = o.rows = n; rebuild(); right(); changed(); } }, `${n}x${n}`))), has ? el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px' }, 'A grade só muda antes de criar chaves.') : null);
-  } else box.append(el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:8px' }, 'Pivô redondo: arraste para mudar a junta. Ponta: com um parâmetro ativo, gire; sem parâmetro, muda o tamanho da alça.'));
+    box.append(opacityBlock(o), el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Grade'), ...[2, 3, 4, 5].map((n) => el('button', { pressed: o.cols === n, disabled: !!has, onclick: () => { snap(); o.cols = o.rows = n; rebuild(); right(); changed(); } }, `${n}x${n}`))), has ? el('p', { className: 'soft', css: 'font-size:12px;margin-top:4px' }, 'A grade só muda antes de criar chaves.') : null);
+  } else box.append(opacityBlock(o), el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:8px' }, 'Pivô redondo: arraste para mudar a junta. Ponta: com um parâmetro ativo, gire; sem parâmetro, muda o tamanho da alça.'));
   box.append(el('div', { className: 'row', css: 'margin-top:8px' }, el('span', { css: 'font-size:13px;font-weight:800' }, 'Parâmetros'), el('button', { disabled: !Object.keys(o.keys).length, onclick: () => transferDialog(o) }, 'Copiar para outras camadas…'), !isMesh(o) ? el('button', { onclick: () => { snap(); const c = A.mirrorDeformer(M, o); sel = [c.id]; afterEdit('Deformador duplicado do outro lado, com as chaves espelhadas.'); } }, 'Duplicar espelhado') : null));
   box.append(el('div', { className: 'row', css: 'margin-top:10px' }, el('button', { onclick: wrapWarp }, icon('curve'), 'Envolver em curva'), el('button', { onclick: () => { tool = 'rot'; ui(); } }, icon('bone'), 'Rotação'), el('button', { className: 'danger', label: 'Apagar', onclick: async () => { if (await confirmBox('Apagar ' + o.name + '?', isMesh(o) ? 'A peça sai do modelo. Dá para desfazer.' : 'O que estava dentro passa para o nível de cima. Dá para desfazer.')) removeObj(o); } }, icon('trash'))));
   return box;
@@ -706,7 +748,7 @@ function exprPanel() {
     !M.expressions.length && el('p', { className: 'soft', css: 'font-size:13.5px' }, 'Cada expressão muda parâmetros (sorriso, olhos, sobrancelhas) e pode ter malhas só dela. Toque para ligar e desligar; várias juntas se combinam.'),
     el('div', { className: 'exps' }, M.expressions.map((x) => el('button', { pressed: rt.expr.active(x), className: x === e ? 'ed' : '', onclick: () => { trigger(x); curExp = x; right(); } }, el('span', { className: 'ic' }, x.icon), x.name, x.key ? el('small', {}, x.key.toUpperCase()) : null))),
     M.expressions.length ? el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => { rt.expr.clear(); right(); } }, 'Desligar todas')) : null,
-    e && expEditor(e), seqBlock()];
+    e && expEditor(e), seqBlock(), ...looksBlock()];
 }
 function trigger(e, o) { const was = rt.expr.active(e); rt.expr.toggle(e, o); if (!was && e.sound) playSound(e.sound); }
 async function playSound(id) { const r = await db.get('media', id); if (r) { const a = new Audio(URL.createObjectURL(r.blob)); a.onended = () => URL.revokeObjectURL(a.src); a.play().catch(() => {}); } }
@@ -724,7 +766,7 @@ async function fromLibrary() {
 function expEditor(e) {
   const modeNames = [['set', 'Igual a'], ['add', 'Somar'], ['mul', 'Multiplicar']], upd = () => changed();
   const setRows = e.set.map((s, i) => el('div', { className: 'setrow' }, select(paramOpts().filter(([id]) => !P(id)?.exp), s.param, (v) => { s.param = v; upd(); }), el('input', { type: 'number', step: 0.05, value: s.v, onchange: (ev2) => { s.v = +ev2.target.value; upd(); } }), select(modeNames, s.mode, (v) => { s.mode = v; upd(); }), el('button', { label: 'Tirar', onclick: () => { snap(); e.set.splice(i, 1); right(); upd(); } }, '×')));
-  const meshCount = [...M.meshes, ...M.deformers].filter((o) => o.keys[e.param]).length;
+  const meshCount = [...M.meshes, ...M.deformers].filter((o) => o.keys[e.param]).length + overCount(e.over);
   return el('div', { className: 'box' },
     el('div', { css: 'display:grid;grid-template-columns:64px 1fr;gap:6px' }, el('input', { type: 'text', value: e.icon, label: 'Ícone', css: 'text-align:center;font-size:22px', onchange: (ev2) => { e.icon = [...ev2.target.value.trim()].slice(0, 2).join('') || '🙂'; right(); upd(); } }), el('input', { type: 'text', value: e.name, label: 'Nome', onchange: (ev2) => { e.name = ev2.target.value.trim().slice(0, 30) || e.name; right(); upd(); } })),
     slider('Intensidade', e.intensity, 0, 1.5, 0.05, (v) => { e.intensity = v; }),
@@ -735,12 +777,12 @@ function expEditor(e) {
       el('button', { onclick: () => pickSound(e) }, icon('music'), e.sound ? 'Trocar som' : 'Som'), e.sound ? el('button', { label: 'Ouvir', onclick: () => playSound(e.sound) }, icon('play')) : null, e.sound ? el('button', { onclick: async () => { await db.del('media', e.sound); e.sound = null; right(); upd(); } }, '×') : null),
     el('h3', {}, 'Ajustes nos parâmetros', el('span', { className: 'row', css: 'gap:4px' }, el('button', { onclick: () => { snap(); e.set.push({ param: 'ParamMouthForm', v: 1, mode: 'set' }); right(); upd(); } }, '+'), el('button', { onclick: () => captureSet(e) }, 'Copiar dos controles'))),
     ...setRows, !e.set.length && el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Nenhum ajuste. Use + ou copie os valores que você deixou nos controles do modo Modelar.'),
-    el('h3', {}, 'Malhas desta expressão'), el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, meshCount ? `${meshCount} peças com forma própria nesta expressão.` : 'Deforme boca, olhos, bochechas e sobrancelhas só para esta expressão.'),
-    el('button', { className: 'primary', onclick: () => editMeshes(e) }, icon('mesh'), 'Editar malhas desta expressão'),
+    el('h3', {}, 'Edição só desta expressão'), el('p', { className: 'soft', css: 'font-size:12.5px;margin-bottom:6px' }, meshCount ? `${meshCount} mudanças guardadas só nesta expressão.` : 'Mude formas, camadas, ordem, opacidade e imagens só para esta expressão. A personagem original não muda.'),
+    el('button', { className: 'primary', onclick: () => editMeshes(e) }, icon('mesh'), 'Editar esta expressão'), e.over ? el('button', { css: 'margin-left:6px', onclick: async () => { if (await confirmBox('Limpar as mudanças de camadas?', 'Volta camadas, ordem, opacidade e imagens desta expressão ao que é da personagem. As formas de malha ficam. Dá para desfazer.', 'Limpar')) { snap(); delete e.over; rebuild(); right(); upd(); } } }, 'Limpar camadas') : null,
     el('div', { className: 'row', css: 'margin-top:12px' }, el('button', { onclick: () => { snap(); curExp = duplicateExpression(M, e); rebuild(); right(); upd(); } }, icon('copy'), 'Duplicar'), el('button', { onclick: () => deliver(new Blob([JSON.stringify(S.exp3(M, e), null, 2)], { type: 'application/json' }), slug(e.name) + '.exp3.json') }, '.exp3.json'),
       el('button', { className: 'danger', onclick: async () => { if (await confirmBox('Apagar ' + e.name + '?', 'A expressão e as malhas dela saem do modelo. Dá para desfazer.')) { snap(); rt.expr.off(e); deleteExpression(M, e); curExp = null; rebuild(); right(); upd(); } } }, icon('trash'))));
 }
-function editMeshes(e) { editExp = e; active = e.param; values[e.param] = 1; rt.expr.clear(); mode = 'model'; tool = sel.length ? 'pts' : 'sel'; $('#area').className = ''; ui(); toast('Escolha uma peça e deforme. Toque em Concluir quando terminar.', 5000); }
+function editMeshes(e) { rt.expr.clear(); if (!enterCtx('exp', e.id)) return; mode = 'model'; tool = sel.length ? 'pts' : 'sel'; $('#area').className = ''; ui(); toast('Escolha uma peça e deforme. Toque em Concluir quando terminar.', 5000); }
 function captureSet(e) { const l = M.params.filter((p) => !p.exp && Math.abs((values[p.id] ?? p.def) - p.def) > 1e-6); if (!l.length) return toast('Todos os controles estão no padrão. Mexa neles no modo Modelar e volte.'); snap(); for (const p of l) { const s = e.set.find((x) => x.param === p.id); if (s) { s.v = values[p.id]; s.mode = 'set'; } else e.set.push({ param: p.id, v: +num(values[p.id], 3), mode: 'set' }); } right(); changed(); toast(l.length + ' ajustes copiados.'); }
 function captureKey(e, b) { b.textContent = 'Aperte uma tecla…'; const f = (k) => { k.preventDefault(); removeEventListener('keydown', f, true); if (k.key === 'Escape') return right(); const key = k.key.length === 1 ? k.key.toLowerCase() : k.key; const other = M.expressions.find((x) => x !== e && x.key === key); if (other) other.key = ''; e.key = key; right(); changed(); }; addEventListener('keydown', f, true); }
 let soundFor = null;
@@ -876,6 +918,7 @@ function motionsBlock() {
 
 // ---------- exportar ----------
 async function exportMenu() {
+  if (ctx) setMode('expr'); // exporta a personagem, não a cópia de trabalho
   const k = await ask('Exportar', (c) => [el('div', { css: 'display:grid;gap:8px;margin-top:12px' },
     el('button', { onclick: () => c('zip') }, 'Cópia do modelo (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Tudo: peças, malhas, chaves, expressões e física. Abre de novo aqui, em outro tablet.')),
     el('button', { onclick: () => c('cubism') }, 'Pacote VTube Studio / Cubism (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Física, nomes, expressões, movimentos, PSD com camadas e imagens. O .moc3 é feito no Cubism Editor (veja o LEIA-ME).')),
@@ -905,9 +948,9 @@ addEventListener('keydown', (e) => {
   if (k === 'delete' && sel.length) { const o = prim(); if (o) removeObj(o); }
 });
 addEventListener('keyup', (e) => { if (e.key === ' ') space = false; });
-addEventListener('pagehide', () => { if (M) S.saveModel(M); });
-S.onStudio((d) => { if (S.mergeStudio(M, d)) { ui(); changed(); } });
-document.addEventListener('visibilitychange', () => { if (document.hidden && M) saveNow(); });
+addEventListener('pagehide', () => { if (M) { S.saveModel(docOf()); H.flush(); } });
+S.onStudio((d) => { if (ctx) S.mergeStudio(ctx.base, d); if (S.mergeStudio(M, d)) { if (!ctx) rebuild(); ui(); changed(); } });
+document.addEventListener('visibilitychange', () => { if (document.hidden && M) { saveNow(); H.flush(); } });
 
 // ---------- início ----------
 persistStorage(); offline();
@@ -1030,7 +1073,8 @@ async function batchDialog() {
 async function validateDialog() {
   const l = A.validate(M);
   const r = await ask('Validar modelo', (c) => [l.length ? el('ul', { css: 'max-height:40dvh;overflow:auto' }, ...l.map((t) => el('li', {}, t))) : el('p', { css: 'margin-top:8px' }, '✓ Nenhum problema encontrado nos parâmetros, chaves, combinações e Glue.'),
-    el('div', { className: 'row' }, l.length ? el('button', { className: 'primary', onclick: () => c(true) }, 'Corrigir o que der') : null, el('button', { onclick: () => c() }, 'Fechar'))]);
+    el('div', { className: 'row' }, l.length ? el('button', { className: 'primary', onclick: () => c(true) }, 'Corrigir o que der') : null, el('button', { onclick: () => c('bordas') }, 'Recuperar bordas cortadas'), el('button', { onclick: () => c() }, 'Fechar'))]);
+  if (r === 'bordas') return fixEdges();
   if (r) { snap(); A.validate(M, true); afterEdit('Corrigido. Dá para desfazer.'); }
 }
 // Glue: duas malhas escolhidas ficam presas pelos vértices que se tocam.
@@ -1166,5 +1210,69 @@ function smoothMesh() {
   for (const i of idx) { let x = 0, y = 0; for (const j of nb[i]) { x += o.verts[j * 2]; y += o.verts[j * 2 + 1]; } const k = nb[i].size || 1, dx = (x / k - o.verts[i * 2]) * 0.5, dy = (y / k - o.verts[i * 2 + 1]) * 0.5; v[i * 2] += dx; v[i * 2 + 1] += dy; uv[i * 2] += dx / tex.w; uv[i * 2 + 1] += dy / tex.h; }
   o.verts = v; o.uv = uv; o.custom = true; afterEdit(`${idx.length} ponto(s) suavizados (bordas protegidas).`);
 }
+// ====================== Opacidade global e por parâmetro, troca de imagem e aparências ======================
+let opP = null;
+function opacityBlock(o) {
+  const box = el('div', {}), pct = (v) => Math.round(v * 100) + '%', pid = opP && P(opP) ? opP : activeP()?.id || Object.keys(o.opk || {})[0] || 'ParamAngleX', p = P(pid) || M.params[0];
+  box.append(slider('Opacidade global', o.opacity ?? 1, 0, 1, 0.01, (v) => { o.opacity = v; }, pct));
+  const d = el('details', { css: 'margin-top:6px', open: !!Object.keys(o.opk || {}).length || opacityBlock.open, ontoggle: () => { opacityBlock.open = d.open; } }, el('summary', { css: 'font-weight:800;font-size:13px' }, 'Opacidade por parâmetro' + (Object.keys(o.opk || {}).length ? ` (${Object.keys(o.opk).length})` : '')),
+    el('p', { className: 'soft', css: 'font-size:12px;margin:4px 0' }, 'Aparece e some conforme o movimento. Multiplica a opacidade global: 50% aqui com 50% lá dá 25%.'),
+    ...Object.entries(o.opk || {}).map(([id, k]) => el('div', { className: 'box', css: 'margin:6px 0;padding:8px' }, el('div', { className: 'row' }, el('b', { css: 'flex:1;font-size:13px' }, P(id)?.name || id), el('button', { pressed: k.smooth !== false, label: 'Transição suave entre os pontos', onclick: () => { snap(); k.smooth = k.smooth === false; right(); changed(); } }, 'Suave'), el('button', { label: 'Tirar a ligação', onclick: () => { snap(); delete o.opk[id]; if (!Object.keys(o.opk).length) delete o.opk; right(); changed(); } }, '×')),
+      ...k.at.map((a, i) => el('div', { className: 'setrow', css: 'grid-template-columns:74px 1fr 34px' }, el('button', { label: 'Ir para este valor', onclick: () => { values[id] = a; stamp++; right(); } }, num(a)), slider('', k.v[i], 0, 1, 0.01, (v) => { k.v[i] = v; }, pct), el('button', { label: 'Tirar ponto', onclick: () => { snap(); k.at.splice(i, 1); k.v.splice(i, 1); if (!k.at.length) delete o.opk[id]; right(); changed(); } }, '×'))))),
+    el('div', { className: 'setrow', css: 'grid-template-columns:1fr 70px;margin-top:6px' }, select(paramOpts().filter(([id]) => !P(id)?.exp), p.id, (v) => { opP = v; right(); }), el('output', { css: 'font-weight:800;text-align:right' }, num(curV(p)))),
+    el('div', { className: 'row', css: 'margin-top:6px;flex-wrap:wrap' }, ...[0, 0.25, 0.5, 0.75, 1].map((v) => el('button', { label: `Gravar ${pct(v)} em ${p.name} = ${num(curV(p))}`, onclick: () => { snap(); for (const x of selObjs()) setOpacityKey(x, p.id, +curV(p).toFixed(4), v); opP = p.id; right(); changed(); } }, '◆ ' + pct(v)))));
+  box.append(d); return box;
+}
+// Troca a imagem de uma peça mantendo posição, deformadores, chaves e física: a malha nova recebe as formas da antiga.
+function swapImage(o) {
+  const inp = el('input', { type: 'file', accept: 'image/*' }); inp.onchange = async () => {
+    const f = inp.files[0]; if (!f) return; const b = busy('Trocando a imagem…');
+    try {
+      const bmp = await S.bitmapOf(f), t0 = texOf(o), src = document.createElement('canvas'); src.width = bmp.width; src.height = bmp.height; src.getContext('2d', { willReadFrequently: true }).drawImage(bmp, 0, 0); bmp.close();
+      const tr = S.trim(src); if (!tr) throw new Error('Essa imagem está vazia.'); const c = tr.c, W = c.width, Hh = c.height, mask = alphaMask(c.getContext('2d').getImageData(0, 0, W, Hh));
+      const mesh = autoMesh(mask, S.meshStep(W, Hh)), F = uvFrame(o), k = Math.min(t0.w / W, t0.h / Hh), w = W * k, h = Hh * k;
+      const rest = []; for (let i = 0; i < mesh.verts.length; i += 2) rest.push(...F(0.5 + ((mesh.verts[i] / W - 0.5) * w) / t0.w, 0.5 + ((mesh.verts[i + 1] / Hh - 0.5) * h) / t0.h)); // encaixa no lugar da imagem antiga, com a posição e o giro atuais da peça
+      const t = { id: 't-' + uid(), name: f.name.replace(/\.[^.]+$/, ''), x: t0.x + (t0.w - w) / 2, y: t0.y + (t0.h - h) / 2, w, h }, blob = await new Promise((ok) => c.toBlob(ok, 'image/png'));
+      await db.put('media', { id: S.texKey(M.id, t.id), blob, name: t.name }); const td = await S.decode(blob); R.setTexture(t.id, td); td.close();
+      snap(); M.textures = [...M.textures, t]; const uv = mesh.verts.map((v, i) => v / (i % 2 ? Hh : W)); setGeometry(o, rest, mesh.tris); o.uv = uv; o.tex = t.id; delete o.custom; vsel.clear(); b.done(); afterEdit('Imagem trocada. As chaves e a física continuam.' + glueMsg());
+    } catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui abrir a imagem.', 5000); }
+  }; inp.click();
+}
+// Peças importadas por versões antigas podiam perder a borda direita e a de baixo. Refaz só a malha que deixa desenho
+// de fora, mantendo posição, chaves e pesos.
+async function fixEdges() {
+  const b = busy('Procurando bordas cortadas…'), todo = [];
+  try {
+    for (const o of M.meshes) {
+      if (o.path || o.custom) continue; const t = texOf(o), r = t && await db.get('media', S.texKey(M.id, t.id)); if (!r) continue;
+      const bmp = await createImageBitmap(r.blob), c = document.createElement('canvas'); c.width = bmp.width; c.height = bmp.height; const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(bmp, 0, 0); bmp.close();
+      const m = alphaMask(g.getImageData(0, 0, c.width, c.height)); if (uncovered(m, o.uv.map((v, i) => v * (i % 2 ? m.h : m.w)), o.tris) > 8) todo.push([o, m]); await new Promise((ok) => setTimeout(ok));
+    }
+    if (!todo.length) return toast('Nenhuma borda cortada. Malhas personalizadas não são verificadas.', 4000);
+    snap(); for (const [o, m] of todo) { const F = uvFrame(o), a = autoMesh(m, S.meshStep(m.w, m.h)), v = []; for (let i = 0; i < a.verts.length; i += 2) v.push(...F(a.verts[i] / m.w, a.verts[i + 1] / m.h)); setGeometry(o, v, a.tris); o.uv = a.verts.map((x, i) => x / (i % 2 ? m.h : m.w)); delete o.custom; }
+    R.prune([]); afterEdit(`Bordas recuperadas em ${todo.length} peça(s): ${todo.map(([o]) => o.name).join(', ').slice(0, 80)}.`);
+  } catch (e) { console.error(e); toast(e.message || 'Não consegui verificar as bordas.', 5000); } finally { b.done(); }
+}
+// Onde cada ponto da imagem (u, v de 0 a 1) cai na forma de repouso: melhor encaixe plano pelos vértices atuais.
+function uvFrame(o) {
+  const n = o.uv.length / 2, A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], X = [0, 0, 0], Y = [0, 0, 0];
+  for (let i = 0; i < n; i++) { const q = [o.uv[i * 2], o.uv[i * 2 + 1], 1]; for (let a = 0; a < 3; a++) { for (let b = 0; b < 3; b++) A[a][b] += q[a] * q[b]; X[a] += q[a] * o.verts[i * 2]; Y[a] += q[a] * o.verts[i * 2 + 1]; } }
+  const det = (m) => m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]), D = det(A);
+  if (Math.abs(D) < 1e-9) { const b = bboxOf(o.verts); return (u, v) => [b.x0 + u * b.w, b.y0 + v * b.h]; }
+  const sol = (R) => [0, 1, 2].map((c) => det(A.map((l, i) => l.map((x, j) => (j === c ? R[i] : x)))) / D), x = sol(X), y = sol(Y);
+  return (u, v) => [x[0] * u + x[1] * v + x[2], y[0] * u + y[1] * v + y[2]];
+}
+const overCount = (o) => (o ? Object.values(o).reduce((n, r) => n + Object.keys(r.set || {}).length + (r.add || []).length + (r.del || []).length, 0) : 0);
+function wearLook(id) { (M.present ||= {}).look = id; rebuild(); right(); changed(); }
+async function askName(title, v = '') { const n = await ask(title, (c) => { const i = el('input', { type: 'text', value: v, onkeydown: (e) => e.key === 'Enter' && c(i.value) }); setTimeout(() => i.focus()); return [field('Nome', i), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c(i.value) }, 'Pronto'), el('button', { onclick: () => c() }, 'Cancelar'))]; }); return n?.trim().slice(0, 30); }
+function editLook(l) { rt.expr.clear(); if (!enterCtx('look', l.id)) return; mode = 'model'; tool = 'sel'; $('#area').className = ''; ui(); toast('Esconda, troque, mova ou acrescente peças. Toque em Concluir quando terminar.', 5000); }
+function looksBlock() {
+  const cur = activeLook(M);
+  return [el('h3', { css: 'margin-top:16px' }, 'Aparências', el('button', { onclick: async () => { const n = await askName('Nova aparência'); if (!n) return; snap(); const l = { id: 'l-' + uid(), name: n, icon: '👗' }; M.looks.push(l); (M.present ||= {}).look = l.id; changed(); editLook(l); } }, icon('plus'), 'Nova')),
+    el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Roupas, penteados, chifres e acessórios trocáveis. Cada aparência guarda só o que muda e usa o mesmo rig.'),
+    el('div', { className: 'exps' }, el('button', { pressed: !cur, onclick: () => wearLook(null) }, 'Original'), ...M.looks.map((l) => el('button', { pressed: l === cur, onclick: () => wearLook(l.id) }, el('span', { className: 'ic' }, l.icon || '👗'), l.name))),
+    cur && el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { className: 'primary', onclick: () => editLook(cur) }, 'Editar'), el('button', { onclick: async () => { const n = await askName('Nome da aparência', cur.name); if (n) { snap(); cur.name = n; right(); changed(); } } }, 'Renomear'), el('button', { onclick: () => { snap(); const c = structuredClone(cur); c.id = 'l-' + uid(); c.name += ' (cópia)'; M.looks.push(c); wearLook(c.id); } }, icon('copy'), 'Duplicar'),
+      el('button', { className: 'danger', label: 'Apagar', onclick: async () => { if (await confirmBox('Apagar ' + cur.name + '?', 'A personagem original não muda. Dá para desfazer.')) { snap(); M.looks = M.looks.filter((x) => x !== cur); wearLook(null); } } }, icon('trash')))];
+}
 // Leitura para testes automáticos (não altera nada).
-Object.defineProperty(window, '__rig', { value: { model: () => M, item: (id) => item(id), view: () => ({ ...view }), values: () => ({ ...values }), sel: () => [...sel] } });
+Object.defineProperty(window, '__rig', { value: { model: () => M, item: (id) => item(id), view: () => ({ ...view }), values: () => ({ ...values }), sel: () => [...sel], doc: () => docOf(), list: () => list.map((x) => ({ id: x.mesh.id, op: x.op, z: x.z, pts: [...x.pts] })), hist: () => [undoL.length, redoL.length] } });

@@ -161,6 +161,16 @@ function accumulate(o, values, acc, params) {
   return acc;
 }
 
+// Opacidade por parâmetro: o.opk = { paramId: { at: [valores], v: [0..1] } }. Multiplica a opacidade global do objeto.
+export function paramOpacity(o, values, params) {
+  let r = 1; for (const pid in o.opk || {}) { const k = o.opk[pid], p = params?.get(pid), x = values[pid]; if (!k.at.length || x === undefined || !p) continue; const [i, t0] = seg(k.at, wrapValue(p, x)), t = k.smooth === false ? t0 : t0 * t0 * (3 - 2 * t0); r *= t0 ? k.v[i] + (k.v[i + 1] - k.v[i]) * t : k.v[i]; }
+  return clamp(r, 0, 1);
+}
+export function setOpacityKey(o, pid, at, v) {
+  const k = ((o.opk ||= {})[pid] ||= { at: [], v: [] }), i = k.at.findIndex((x) => Math.abs(x - at) < 1e-4); v = clamp(v, 0, 1);
+  if (i >= 0) { k.v[i] = v; return k; } let j = 0; while (j < k.at.length && k.at[j] < at) j++; k.at.splice(j, 0, at); k.v.splice(j, 0, v); return k;
+}
+
 // ---------- avaliação ----------
 // Monta o estado de cada deformador e devolve uma função que leva pontos (no espaço de repouso
 // de um deformador) até o espaço final do modelo.
@@ -188,7 +198,8 @@ export class Evaluator {
       const L = applyT(mesh, acc.T, p); // transformação dos keyforms (posição, rotação, escala, inclinação) em torno do pivô
       const local = mesh.parent ? Float64Array.from(p) : p; // antes dos deformadores: o editor converte arrastos com isso
       if (mesh.skin?.bones?.length) this.skin(mesh, p); else if (mesh.parent) this.toModel(mesh.parent, p);
-      let op = clamp(mesh.opacity + acc.op, 0, 1), vis = mesh.visible, part = this.partById.get(mesh.part);
+      let op = clamp(mesh.opacity + acc.op, 0, 1) * paramOpacity(mesh, values, this.paramById), vis = mesh.visible, part = this.partById.get(mesh.part);
+      for (let d = this.defs.get(mesh.parent), g = 0; d && g++ < 64; d = this.defs.get(d.parent)) { op *= (d.opacity ?? 1) * (d.opk ? paramOpacity(d, values, this.paramById) : 1); }
       while (part) { op *= part.opacity; vis = vis && part.visible; part = this.partById.get(part.parent); }
       const col = (base, dc, lo) => (base || dc ? [0, 1, 2].map((j) => clamp((base?.[j] ?? lo) + (dc?.[j] ?? 0), 0, 1)) : null);
       out.push({ mesh, pts: p, local, T: acc.T || null, L, op: vis ? op : 0, z: mesh.z + acc.z, mul: col(mesh.mul, acc.mc, 1), scr: col(mesh.scr, acc.sc, 0) });
@@ -321,7 +332,7 @@ export function inverseTo(ev, id, pts) {
 // Remove referências a um parâmetro apagado.
 export function dropParam(m, pid) {
   m.params = m.params.filter((p) => p.id !== pid);
-  for (const o of [...m.meshes, ...m.deformers]) { delete o.keys[pid]; for (const c in o.combo || {}) if (o.combo[c].a === pid || o.combo[c].b === pid) delete o.combo[c]; }
+  for (const o of [...m.meshes, ...m.deformers]) { delete o.keys[pid]; if (o.opk) delete o.opk[pid]; for (const c in o.combo || {}) if (o.combo[c].a === pid || o.combo[c].b === pid) delete o.combo[c]; }
   for (const p of m.params) if (p.link && !m.params.some((q) => q !== p && q.link === p.link)) delete p.link;
   for (const e of m.expressions) e.set = e.set.filter((s) => s.param !== pid);
   m.tracking.map = m.tracking.map.filter((t) => t.param !== pid);

@@ -5,6 +5,7 @@ import { ExpressionState } from './expressions.js';
 import { PhysicsSim } from './physics.js';
 import { RigRenderer } from './render.js';
 import { loadTextures } from './store.js';
+import { applyOver, activeLook, mixLists } from './override.js';
 
 // De onde vem cada sinal do rastreamento. "L" no Live2D é o olho esquerdo DA PERSONAGEM,
 // que fica do lado direito da tela; por isso eyeL lê o olho da direita da tela.
@@ -36,13 +37,24 @@ export class VoiceReader {
 
 export class RigRuntime {
   constructor(model) {
-    this.model = model; this.ev = new Evaluator(model); this.phys = new PhysicsSim(); this.expr = new ExpressionState();
+    this.model = model; this.rebuild(); this.phys = new PhysicsSim(); this.expr = new ExpressionState();
     this.t = 0; this.blink = 3; this.smoothed = {}; this.voiceQ = []; this.mouth = { open: 0, form: 0, v: {} }; this.values = this.ev.defaults();
   }
-  rebuild() { this.ev.rebuild(); }
+  // A aparência escolhida (roupa, penteado...) troca a personagem inteira; cada expressão ligada entra por cima.
+  rebuild() { this.look = activeLook(this.model); this.base = applyOver(this.model, this.look?.over); this.ev = new Evaluator(this.base); this.evs = new Map(); }
+  evaluate(v) {
+    const B = this.ev.run(v); let L = B;
+    for (const e of [...this.model.expressions].sort((a, b) => (a.priority || 0) - (b.priority || 0))) {
+      const w = e.over ? v[e.param] || 0 : 0; if (w <= 0.001) continue; let x = this.evs.get(e.id);
+      if (!x || x.over !== e.over) { x = { over: e.over, ev: new Evaluator(applyOver(this.base, e.over)) }; this.evs.set(e.id, x); }
+      const V = { ...v }; for (const p of x.ev.model.params) V[p.id] ??= p.def; L = mixLists(L, B, x.ev.run(V), w);
+    }
+    return L;
+  }
   // inp: { pose, voice: VoiceReader, base: valores de partida, look: [x, y] -1..1, physics, auto }
   frame(dt, inp = {}) {
-    const m = this.model, params = this.ev.paramById, v = { ...this.ev.defaults(), ...(inp.base || {}) }; this.t += dt;
+    if (activeLook(this.model) !== this.look) this.rebuild();
+    const m = this.base, params = this.ev.paramById, v = { ...this.ev.defaults(), ...(inp.base || {}) }; this.t += dt;
     const auto = inp.auto ?? true, pose = inp.pose?.present ? inp.pose : null;
     if (auto && m.auto?.breath !== false && params.has('ParamBreath')) v.ParamBreath = Math.sin(this.t * 1.9) * 0.5 + 0.5;
     // olhar para a caneta, quando não há câmera
@@ -68,7 +80,7 @@ export class RigRuntime {
     const keep = {}; for (const p of m.params) if (p.prio === 'tracking' && pose) keep[p.id] = v[p.id]; else if (p.prio === 'manual' && inp.base && p.id in inp.base) keep[p.id] = inp.base[p.id];
     this.expr.update(m, dt); this.expr.apply(m, params, v, { live: inp.live ?? !!pose, k: m.present?.exprK ?? 1 }); Object.assign(v, keep); // prioridades por parâmetro
     if (inp.physics !== false) this.phys.step(m, params, v, dt);
-    this.values = v; return this.ev.run(v);
+    this.values = v; return this.evaluate(v);
   }
   ease(v, id, to, dt, sp) { const s = this.smoothed['~' + id] ?? to; this.smoothed['~' + id] = s + (to - s) * (1 - Math.exp(-dt * sp)); if (this.ev.paramById.has(id)) v[id] = this.smoothed['~' + id]; }
   lipsync(v, voice, dt) {
@@ -110,6 +122,8 @@ export class RigAvatar {
     if (this.rec.present?.single) for (const x of this.rec.expressions) if (x !== e) this.rt.expr.off(x);
     this.rt.expr.on(e);
   }
+  looks() { return this.rec.looks || []; }
+  wear(id) { (this.rec.present ||= {}).look = id || null; this.rt.rebuild(); }
   isOn(e) { return this.rt.expr.active(e); }
   // O modelo mudou no editor: troca os dados mantendo as expressões ligadas. Imagens novas pedem recarga completa.
   sameArt(rec) { return JSON.stringify(rec.textures.map((t) => [t.id, t.w, t.h])) === JSON.stringify(this.rec.textures.map((t) => [t.id, t.w, t.h])) && (rec.texRev || 0) === (this.rec.texRev || 0); }

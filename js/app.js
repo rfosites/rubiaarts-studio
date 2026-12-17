@@ -103,7 +103,8 @@ function rigExpressionButtons() {
   if (!rec.expressions.length) return [el('p', { css: 'font-size:11px;width:76px;text-align:center' }, 'Crie expressões no Rigging e elas aparecem aqui.')];
   return [...list.map(btn), el('button', { className: 'expr-neutral', css: 'min-height:44px', onclick: () => { avatar.clearExpression(); syncPressed(); } }, el('b', { css: 'font-size:22px' }, '😐'), 'Neutro'),
     el('button', { css: 'min-height:40px', pressed: exEdit, onclick: () => { exEdit = !exEdit; renderEmotions(); } }, exEdit ? '✓ Pronto' : '✎ Editar'),
-    exEdit ? el('button', { css: 'min-height:40px', onclick: presentSettings }, '⚙ Mistura') : null].filter(Boolean);
+    exEdit ? el('button', { css: 'min-height:40px', onclick: presentSettings }, '⚙ Mistura') : null,
+    ...(rec.looks?.length ? [{ id: null, name: 'Original', icon: '🙂' }, ...rec.looks].map((l) => el('button', { pressed: (P.look || null) === l.id, label: 'Aparência: ' + l.name, onclick: () => { avatar.wear(l.id); savePresent(); } }, (l.icon || '👗') + ' ' + l.name)) : [])].filter(Boolean);
 }
 function syncPressed() { if (!isRig()) return; for (const b of $('#emotions').querySelectorAll('button.expr')) { const e = avatar.rec.expressions.find((x) => x.id === b.dataset.id); if (e) b.setAttribute('aria-pressed', avatar.isOn(e)); } }
 setInterval(syncPressed, 250); // expressões com duração desligam sozinhas

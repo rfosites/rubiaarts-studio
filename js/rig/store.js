@@ -4,12 +4,13 @@
 import { db } from '../db.js';
 import { newModel, newMesh, rid } from './engine.js';
 import { alphaMask, autoMesh } from './mesh.js';
+import { History } from '../history.js';
 
 export const texKey = (mid, tid) => `rigtex:${mid}:${tid}`;
 const MAX_SIDE = 4096;
 
 export async function listModels() { return (await db.all('avatars')).filter((a) => a.type === 'rig').sort((a, b) => (b.updated || 0) - (a.updated || 0)); }
-const sync = 'BroadcastChannel' in self ? new BroadcastChannel('kemono-rig') : null;
+const sync = 'BroadcastChannel' in globalThis ? new BroadcastChannel('kemono-rig') : null;
 export const onStudio = (f) => sync?.addEventListener('message', (m) => m.data?.from === 'studio' && f(m.data));
 // Salva e avisa o Estúdio (outra aba) para pegar as expressões e o modelo atualizados.
 export async function saveModel(m) { m.updated = Date.now(); await db.put('avatars', m); sync?.postMessage({ from: 'rig', id: m.id }); }
@@ -19,12 +20,15 @@ export function mergeStudio(m, d) {
   for (const x of d.expressions) { const e = m.expressions.find((y) => y.id === x.id); if (e) Object.assign(e, x); }
   return true;
 }
+// Alfa pré-multiplicado já na leitura: o WebGL ignora UNPACK_PREMULTIPLY_ALPHA para ImageBitmap, e sem isto a cor
+// escondida nos pixels transparentes vaza na borda (contorno branco).
+export const decode = (blob) => createImageBitmap(blob, { premultiplyAlpha: 'premultiply' });
 export async function loadTextures(m) {
   const out = new Map();
-  await Promise.all(m.textures.map(async (t) => { const r = await db.get('media', texKey(m.id, t.id)); if (r) out.set(t.id, await createImageBitmap(r.blob, { premultiplyAlpha: 'none' })); }));
+  await Promise.all(m.textures.map(async (t) => { const r = await db.get('media', texKey(m.id, t.id)); if (r) out.set(t.id, await decode(r.blob)); }));
   return out;
 }
-export async function deleteModel(m) { for (const t of m.textures) await db.del('media', texKey(m.id, t.id)); await db.del('avatars', m.id); }
+export async function deleteModel(m) { for (const t of m.textures) await db.del('media', texKey(m.id, t.id)); await db.del('avatars', m.id); await History.drop(m.id); }
 export async function duplicateModel(m) {
   const c = structuredClone(m); c.id = Date.now().toString(36) + rid().slice(0, 4); c.name = m.name + ' (cópia)'; c.created = c.updated = Date.now();
   const media = []; for (const t of m.textures) { const r = await db.get('media', texKey(m.id, t.id)); if (r) media.push({ id: texKey(c.id, t.id), blob: r.blob, name: r.name }); }
@@ -35,12 +39,12 @@ const canvasOf = (w, h) => { const c = document.createElement('canvas'); c.width
 const toBlob = (c) => new Promise((ok, no) => c.toBlob((b) => (b ? ok(b) : no(new Error('Falta memória para guardar a imagem.'))), 'image/png'));
 
 // Recorta a parte visível de um canvas. Devolve { c, x, y } ou null se estiver vazio.
-function trim(src) {
+export function trim(src) {
   const w = src.width, h = src.height, d = src.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, w, h).data;
   let x0 = w, y0 = h, x1 = -1, y1 = -1;
-  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (d[(y * w + x) * 4 + 3] > 3) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (d[(y * w + x) * 4 + 3] > 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
   if (x1 < 0) return null;
-  const p = 2; x0 = Math.max(0, x0 - p); y0 = Math.max(0, y0 - p); x1 = Math.min(w - 1, x1 + p); y1 = Math.min(h - 1, y1 + p);
+  const p = 2; x0 -= p; y0 -= p; x1 += p; y1 += p; // sempre sobra margem transparente, mesmo quando o desenho encosta no fim da folha
   const c = canvasOf(x1 - x0 + 1, y1 - y0 + 1); c.getContext('2d').drawImage(src, -x0, -y0); return { c, x: x0, y: y0 };
 }
 
@@ -61,7 +65,7 @@ export async function addLayer(m, name, canvas, x, y, extra = {}, media = []) {
 export async function remesh(m, mesh, k = 1) {
   const t = m.textures.find((x) => x.id === mesh.tex), r = await db.get('media', texKey(m.id, t.id)); if (!r) throw new Error('A imagem desta peça sumiu.');
   const bmp = await createImageBitmap(r.blob), c = canvasOf(t.w, t.h), g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(bmp, 0, 0); bmp.close();
-  const a = autoMesh(alphaMask(g.getImageData(0, 0, t.w, t.h)), meshStep(t.w, t.h, k));
+  const mk = alphaMask(g.getImageData(0, 0, c.width, c.height)), a = autoMesh(mk, meshStep(t.w, t.h, k));
   mesh.verts = a.verts.map((v, i) => v + (i % 2 ? t.y : t.x)); mesh.uv = a.verts.map((v, i) => v / (i % 2 ? t.h : t.w)); mesh.tris = a.tris; mesh.keys = {}; mesh.parent = null;
 }
 
@@ -117,7 +121,7 @@ export async function fromImages(files, onStep = () => {}) {
 }
 
 // SVG não vira ImageBitmap direto em todo navegador: passa por uma <img>.
-async function bitmapOf(f) {
+export async function bitmapOf(f) {
   if (!/svg/i.test(f.type) && !/\.svg$/i.test(f.name)) return createImageBitmap(f);
   const url = URL.createObjectURL(f), img = new Image(); img.src = url; await img.decode(); const w = img.naturalWidth || 1000, h = img.naturalHeight || 1000, c = canvasOf(w, h); c.getContext('2d').drawImage(img, 0, 0, w, h); URL.revokeObjectURL(url); return createImageBitmap(c);
 }
