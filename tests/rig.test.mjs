@@ -106,4 +106,27 @@ const run = (m, v) => { const ev = new E.Evaluator(m); return ev.run({ ...ev.def
   const b = { ParamMouthForm: -0.3, ParamBrowLY: 0 }; st.apply(m, P, b, { live: false }); ok(b.ParamMouthForm === 1, 'sem câmera: expressão inteira');
   const c = { ParamMouthForm: 0, ParamBrowLY: 0 }; st.apply(m, P, c, { k: 0.5 }); ok(near(c.ParamBrowLY, 0.5), 'força geral das expressões');
 }
+// ---------- pivô por peça, Bézier na timeline, malha com Skinning ----------
+{
+  const m = model(), o = m.meshes[0], X1 = E.findParam(m, 'ParamX'), Y1 = E.findParam(m, 'ParamY'); X1.weight = 0.8;
+  E.addKey(o, X1, 1).t = { ...E.T0(), r: 40, sx: 1.3, x: 5 }; E.addKey(o, X1, -1).t = { ...E.T0(), r: -25, kx: 0.2 }; E.addKey(o, Y1, 1).t = { ...E.T0(), r: 15, sy: 0.7, y: -8 };
+  A.gridForm(m, o, X1, Y1, 1, 1).t = { ...E.T0(), r: 10, x: 3, sx: 1.1 };
+  const at = [{}, { ParamX: 1 }, { ParamX: -1 }, { ParamY: 1 }, { ParamX: 1, ParamY: 1 }], shot = () => at.map((v) => [...run(m, v)]), same = (a, b) => a.every((l, i) => l.every((x, j) => near(x, b[i][j], 1e-6)));
+  const a = shot(); E.setPivot(m, o, [110, 190]); ok(same(a, shot()) && o.pivot[0] === 110, 'mudar o pivô não mexe o desenho nos keyforms nem na grade 2D');
+  ok(JSON.parse(JSON.stringify(m)).meshes[0].pivot[1] === 190, 'pivô salvo com a peça'); E.setPivot(m, o, null); ok(same(a, shot()) && !o.pivot, 'pivô de volta ao centro: desenho igual');
+  const m2 = model(), q = m2.meshes[0]; E.setPivot(m2, q, [100, 100]); E.addKey(q, E.findParam(m2, 'ParamX'), 1).t = { ...E.T0(), r: 90 };
+  ok([0.25, 0.5, 1].every((v) => { const p = run(m2, { ParamX: v }); return near(p[0], 100) && near(p[1], 100); }), 'giro em torno do pivô salvo: a junta fica parada no caminho todo');
+  const m3 = model(), s = m3.meshes[0], d = structuredClone(s); d.id = 'destino'; m3.meshes.push(d); E.setPivot(m3, s, [100, 100]); E.addKey(s, E.findParam(m3, 'ParamX'), 1).t = { ...E.T0(), r: 30 }; A.transferKeys(m3, s, d);
+  const ev = new E.Evaluator(m3), l = ev.run({ ...ev.defaults(), ParamX: 1 }); ok(l[0].pts.every((x, i) => near(x, l[1].pts[i])), 'copiar parâmetros de peça com pivô próprio: mesmo resultado');
+}
+{
+  const l = [[0, 0, 'b', [0.2, 0, 0.3, 1]], [2, 10]]; ok(A.sampleTrack(l, 0) === 0 && A.sampleTrack(l, 2) === 10 && near(A.sampleTrack(l, 1), 7.71, 0.05), 'timeline: curva Bézier própria');
+  ok(JSON.stringify(A.motion3Segments(l)) === '[0,0,1,0.4,0,0.6,10,2,10]', 'timeline: alças vão para o motion3');
+  const c = []; A.pasteKeys(c, A.copyKeys(l, 0, 2), 1, null, { min: 0, max: 10 }); ok(c[0][2] === 'b' && c[0][3][0] === 0.2 && c[0][3] !== l[0][3], 'copiar e colar keyframes mantém a curva');
+  const k = [[0, 0], [2, 1]]; A.setInterp(k, 1, 1, 'b'); ok(k[0][2] === 'b' && k[1].length === 2, 'cursor entre dois keyframes: muda aquele intervalo'); A.setInterp(k, 1, 1, 'l'); ok(k[0].length === 2, 'voltar para linear limpa as alças');
+}
+{
+  const m = model(), o = m.meshes[0]; o.skin = { bones: ['a', 'b'], w: [1, 0, 0.5, 0.5, 0, 1, 0.2, 0.8] }; E.remapMeshForms(o, [{ i: 0 }, { i: 2 }, { tri: [0, 1, 2], w: [0.5, 0.5, 0] }]);
+  ok([1, 0, 0, 1, 0.75, 0.25].every((x, i) => near(o.skin.w[i], x)), 'mudar a malha reamostra os pesos do Skinning');
+}
 console.log(fails ? `\n${fails} falha(s)` : '\nTodos os testes passaram.'); process.exitCode = fails ? 1 : 0;

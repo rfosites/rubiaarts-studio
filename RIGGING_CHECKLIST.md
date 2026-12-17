@@ -2,7 +2,7 @@
 
 Legenda: ✅ feito e testado · 🟡 parcial · ❌ não feito
 
-Testes automáticos do motor: `node tests/rig.test.mjs` (23 verificações: interpolação 1D, grade 2D bilinear,
+Testes automáticos do motor: `node tests/rig.test.mjs` (43 verificações: interpolação 1D, grade 2D bilinear,
 isolamento entre keyforms, Copy/Paste com transformação, vinculação sem perda, salvar/carregar).
 Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simulados (`pointerType: 'touch'`).
 
@@ -16,8 +16,8 @@ Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simu
 - ✅ Mover, girar (alça redonda), escala proporcional (cantos), esticar/achatar (laterais), inclinar (modo Inclinar),
   distorcer cada canto (modo Distorcer cantos, grava nos vértices do keyform), espelhar (⇋), travar proporção,
   várias peças ao mesmo tempo.
-- 🟡 Pivô: arrastável (cruz vermelha) e usado como centro do giro e da escala. Fica guardado durante a seleção,
-  mas não é salvo por peça (cada peça gira em torno do próprio centro, com a posição compensada).
+- ✅ Pivô salvo por peça: arrastar a cruz vermelha com uma peça escolhida grava nela, sem mexer no desenho dos keyforms.
+  Com várias peças escolhidas, o pivô é do grupo e vale só durante a seleção.
 - ✅ Undo/redo (T7), salvar e recarregar (T8).
 - 🟡 Toque/S Pen: usa Pointer Events com `touch-action: none` e alças com área mínima para o dedo e a caneta.
   Testado com mouse e toque simulado; não foi testado num tablet de verdade.
@@ -39,18 +39,19 @@ Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simu
 - ✅ Densidade (Mais/Menos pontos), suavizar (bordas protegidas), "Tornar personalizada" (a malha automática pede confirmação).
 - ✅ Copiar/colar malha entre peças, espelhar malha, duplicar peça. As formas das chaves são reamostradas.
 - ✅ Vértices gravados por keyform (Pontos, Deformar, Distorcer cantos), com undo/redo.
-- 🟡 Copiar/colar e espelhar malha tiram o Skinning e o Glue da peça (os índices dos pontos mudam). O app avisa nas mensagens.
+- ✅ Copiar/colar e espelhar malha mantêm o Skinning (pesos reamostrados) e refazem o Glue onde os pontos encostam;
+  se nenhum encostar, o Glue sai e o app avisa. Pôr e tirar pontos também ajusta os dois.
 
 ## Fase 4
 - ✅ 4.1 Parâmetros: nome/ID, limites, grupos, busca, validação, duplicar, lote, apagar keyform(s) com confirmação,
   travar padrão, selecionar peças.
 - ✅ 4.2 Copy/Paste/Paste Special/Blend Form, com espelho; a transformação entra como propriedade.
-- 🟡 4.3 Interpolação linear/suave/Bézier/degrau por parâmetro; curva Bézier editável por números, não por alças.
+- ✅ 4.3 Interpolação linear/suave/Bézier/degrau por parâmetro; curva Bézier com alças arrastáveis ou por números.
 - ✅ 4.4 Opacidade, visibilidade, ordem, Multiply/Screen, máscara invertida por parâmetro.
 - 🟡 4.5 Warp, rotação, hierarquia, Skinning (pesos automáticos, sem pintura manual), ArtPath, Glue, áreas de toque,
   Motion Mirroring, edição espelhada, Repeat, pesos. Deformação compartilhada = colocar as peças no mesmo deformador.
-- 🟡 4.6 Timeline: copiar, recortar, colar, mover, mudar entre trilhas, modos de colagem, interpolação por trecho.
-  Falta um editor de curvas com alças Bézier.
+- ✅ 4.6 Timeline: copiar, recortar, colar, mover, mudar entre trilhas, modos de colagem, interpolação por trecho,
+  curvas Bézier com alças (vão para o .motion3.json).
 - ✅ 4.7 VTuber: rastreamento, voz/fonemas, piscar, física, expressões, prioridade por parâmetro.
 
 ## Não possível

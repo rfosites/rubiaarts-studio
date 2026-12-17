@@ -1,7 +1,7 @@
 // Ferramentas avançadas de rigging, sem DOM (testáveis):
 // Copy/Paste/Blend Form de UMA chave (keyform), espelhamento, combinações de dois parâmetros (4 cantos),
 // vinculação, validação, e edição de keyframes da timeline (que é outra coisa: valores no tempo).
-import { addKey, keyIndex, emptyForm, formSize, warpRest, clamp, sampleKey, lerpT, isIdT } from './engine.js';
+import { setPivot, bezierY, addKey, keyIndex, emptyForm, formSize, warpRest, clamp, sampleKey, lerpT, isIdT } from './engine.js';
 
 const isMesh = (o) => !o.type;
 // ---------- Keyform: copiar só a forma de um ponto ----------
@@ -143,13 +143,13 @@ export function validate(m, fix = false) {
 // ---------- timeline: keyframes (tempo, valor), diferente de keyform ----------
 // tracks: { paramId: [[t, v], ...] } em ordem de tempo.
 export function keysIn(l, t0, t1) { return l.filter(([t]) => t >= t0 - 1e-6 && t <= t1 + 1e-6); }
-export function copyKeys(l, t0, t1) { const k = keysIn(l, t0, t1); return k.map(([t, v]) => [t - t0, v]); }
+export function copyKeys(l, t0, t1) { const k = keysIn(l, t0, t1); return k.map(([t, v, ...c]) => [t - t0, v, ...structuredClone(c)]); }
 export function cutKeys(l, t0, t1) { const c = copyKeys(l, t0, t1); const rest = l.filter(([t]) => t < t0 - 1e-6 || t > t1 + 1e-6); l.splice(0, l.length, ...rest); return c; }
 // mode: 'keep' (valores originais), 'clamp' (limitar ao destino), 'scale' (proporcional entre os limites)
 export function pasteKeys(l, clip, at, from, to, mode = 'keep') {
   const conv = (v) => (mode === 'scale' && from ? to.min + ((v - from.min) / (from.max - from.min || 1)) * (to.max - to.min) : mode === 'clamp' ? clamp(v, to.min, to.max) : v);
   const end = at + (clip.length ? clip[clip.length - 1][0] : 0), rest = l.filter(([t]) => t < at - 1e-6 || t > end + 1e-6);
-  l.splice(0, l.length, ...[...rest, ...clip.map(([t, v]) => [+(at + t).toFixed(4), +conv(v).toFixed(4)])].sort((a, b) => a[0] - b[0]));
+  l.splice(0, l.length, ...[...rest, ...clip.map(([t, v, ...c]) => [+(at + t).toFixed(4), +conv(v).toFixed(4), ...structuredClone(c)])].sort((a, b) => a[0] - b[0]));
 }
 export function moveKeys(l, t0, t1, dt, dur) { for (const k of l) if (k[0] >= t0 - 1e-6 && k[0] <= t1 + 1e-6) k[0] = +clamp(k[0] + dt, 0, dur).toFixed(4); l.sort((a, b) => a[0] - b[0]); }
 // Remove keyframes que estão na reta dos vizinhos (Ramer–Douglas–Peucker).
@@ -162,7 +162,7 @@ export function simplify(l, tol = 0.01) {
 const NEG = new Set(['ParamAngleX', 'ParamAngleZ', 'ParamBodyAngleX', 'ParamBodyAngleZ', 'ParamEyeBallX']);
 export function mirrorMotion(m, mo) {
   const out = {}, swap = (id) => { for (const [a, b] of [['L', 'R'], ['R', 'L']]) { const re = new RegExp(`(Param\\w*?)${a}(?=[A-Z]|$)`); if (re.test(id)) { const o = id.replace(re, `$1${b}`); if (m.params.some((p) => p.id === o)) return o; } } return id; };
-  for (const [id, l] of Object.entries(mo.tracks)) { const p = m.params.find((q) => q.id === id), to = swap(id); out[to] = l.map(([t, v]) => [t, NEG.has(id) && p ? p.def - (v - p.def) : v]); }
+  for (const [id, l] of Object.entries(mo.tracks)) { const p = m.params.find((q) => q.id === id), to = swap(id); out[to] = l.map(([t, v, ...c]) => [t, NEG.has(id) && p ? p.def - (v - p.def) : v, ...structuredClone(c)]); }
   return out;
 }
 
@@ -184,16 +184,21 @@ export function pathStrip(pts, width) {
   for (let i = 0; i < ext.length - 1; i++) { const a = i * 2; tris.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
   return { verts, tris, spine: l };
 }
-// ---------- timeline: interpolação por keyframe (k[2]: 'l' linear, 's' suave, 'c' degrau) ----------
+// ---------- timeline: interpolação por keyframe (k[2]: 'l' linear, 's' suave, 'c' degrau, 'b' Bézier com alças em k[3] = [x1, y1, x2, y2]) ----------
 export function sampleTrack(l, t) {
   let i = 0; while (i < l.length - 1 && l[i + 1][0] <= t) i++; const a = l[i], b = l[i + 1]; if (!b || t <= a[0]) return a[1];
-  let u = (t - a[0]) / (b[0] - a[0] || 1); if (a[2] === 's') u = u * u * (3 - 2 * u); else if (a[2] === 'c') u = 0; return a[1] + (b[1] - a[1]) * u;
+  let u = (t - a[0]) / (b[0] - a[0] || 1); if (a[2] === 's') u = u * u * (3 - 2 * u); else if (a[2] === 'c') u = 0; else if (a[2] === 'b') u = bezierY(a[3], u); return a[1] + (b[1] - a[1]) * u;
 }
-export function setInterp(l, t0, t1, k) { for (const x of l) if (x[0] >= t0 - 1e-6 && x[0] <= t1 + 1e-6) { if (k === 'l') x.length = 2; else x[2] = k; } }
+// Sem keyframe no trecho escolhido, vale para o intervalo onde o trecho está.
+export function setInterp(l, t0, t1, k) {
+  let on = l.filter((x) => x[0] >= t0 - 1e-6 && x[0] <= t1 + 1e-6); if (!on.length) on = l.filter((x, i) => x[0] <= t0 && l[i + 1]?.[0] > t0);
+  for (const x of on) { if (k === 'b') { x[2] = 'b'; x[3] ||= [0.42, 0, 0.58, 1]; } else { x.length = 2; if (k !== 'l') x[2] = k; } }
+  return on.length;
+}
 // Segmentos .motion3.json: 0 linear, 1 bézier, 2 degrau.
 export function motion3Segments(l) {
   const seg = [l[0][0], l[0][1]];
-  for (let i = 1; i < l.length; i++) { const a = l[i - 1], b = l[i], d = (b[0] - a[0]) / 3; if (a[2] === 's') seg.push(1, a[0] + d, a[1], b[0] - d, b[1], b[0], b[1]); else if (a[2] === 'c') seg.push(2, b[0], b[1]); else seg.push(0, b[0], b[1]); }
+  for (let i = 1; i < l.length; i++) { const a = l[i - 1], b = l[i], d = (b[0] - a[0]) / 3; if (a[2] === 's') seg.push(1, a[0] + d, a[1], b[0] - d, b[1], b[0], b[1]); else if (a[2] === 'b') { const [x1, y1, x2, y2] = a[3], T = (x) => a[0] + x * (b[0] - a[0]), V = (y) => a[1] + y * (b[1] - a[1]); seg.push(1, T(x1), V(y1), T(x2), V(y2), b[0], b[1]); } else if (a[2] === 'c') seg.push(2, b[0], b[1]); else seg.push(0, b[0], b[1]); }
   return seg;
 }
 
@@ -235,7 +240,13 @@ const kindOf = (o) => (o.type === 'rot' ? 'rot' : 'shape');
 // Copia as chaves de src para dst. opts: { params: [ids] (null = todos), mirror, replace (padrão true) }.
 // No espelho: troca lado (L/R) do parâmetro e inverte os de direção, para o movimento ir para o lado certo.
 // Devolve quantos parâmetros foram copiados. Nunca mexe em src.
-export function transferKeys(model, src, dst, { params = null, mirror = false } = {}) {
+export function transferKeys(model, src, dst, opts = {}) {
+  if ((!src.pivot && !dst.pivot) || src.type === 'rot' || dst.type === 'rot') return copyOver(model, src, dst, opts);
+  // pivôs próprios: copia em relação ao centro das duas peças e depois devolve o pivô do destino
+  const s = structuredClone(src), keep = dst.pivot; setPivot(model, s, null); setPivot(model, dst, null);
+  try { return src === dst && !opts.mirror ? 0 : copyOver(model, s, dst, opts); } finally { if (keep) setPivot(model, dst, keep); }
+}
+function copyOver(model, src, dst, { params = null, mirror = false } = {}) {
   if (src === dst && !mirror) return 0; if (kindOf(src) !== kindOf(dst)) throw new Error('Só dá para colar entre peças do mesmo tipo (malha/grade com malha/grade, rotação com rotação).');
   const P = new Map(model.params.map((p) => [p.id, p])), has = (id) => P.has(id), R = dst.type === 'rot' ? null : resampler(src, dst, mirror);
   const want = (id) => !params || params.includes(id), map = (id) => (mirror ? sideSwap(id, has) : id), flip = (id) => mirror && DIR_PARAMS.test(id);

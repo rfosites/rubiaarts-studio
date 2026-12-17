@@ -16,7 +16,7 @@ import * as K from './keywords.js';
 import { rigObject, MOTIONS } from './objrig.js';
 import { perf } from '../perf.js';
 import * as A from './advanced.js';
-import { INTERP, gluePairs, autoSkin, T0, pivotOf } from './engine.js';
+import { INTERP, gluePairs, autoSkin, T0, pivotOf, setPivot, ease } from './engine.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
 let M = null, ev = null, R = null, rt = null, values = {}, shown = {}, list = [], DPR = 1;
@@ -317,7 +317,15 @@ function xfBox() {
   for (const o of selObjs()) { const h = isMesh(o) ? item(o.id)?.pts : ev.handles(o.id); if (!h) continue; for (let i = 0; i < h.length; i += 2) { x0 = Math.min(x0, h[i]); x1 = Math.max(x1, h[i]); y0 = Math.min(y0, h[i + 1]); y1 = Math.max(y1, h[i + 1]); } }
   if (!isFinite(x0)) return null; if (x1 - x0 < 2) { x0 -= 1; x1 += 1; } if (y1 - y0 < 2) { y0 -= 1; y1 += 1; } return { x0, y0, x1, y1 };
 }
-function xfPivot(b) { if (xfPivSel !== sel.join()) { xfPiv = null; xfPivSel = sel.join(); } return xfPiv || [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2]; }
+// Uma peça só: o pivô fica salvo nela (o.pivot). Várias: pivô do grupo, só durante a seleção.
+const soloPiv = () => { const o = sel.length === 1 ? obj(sel[0]) : null; return o && o.type !== 'rot' ? o : null; };
+const xfState = (o) => (isMesh(o) ? item(o.id) : ev.state.get(o.id));
+function pivotNow(o) { const T = xfState(o)?.T, v = pivotOf(o), q = Float64Array.from([v[0] + (T?.x || 0), v[1] + (T?.y || 0)]); if (o.parent) ev.toModel(o.parent, q); return [...q]; }
+function savePivot(o, m) { // m = ponto na tela do modelo; null = centro
+  snap(); if (m) { const s = xfState(o), v = pivotOf(o), q = Float64Array.from(m); if (o.parent) inverseTo(ev, o.parent, q); const d = invL(s?.L, [q[0] - v[0] - (s?.T?.x || 0), q[1] - v[1] - (s?.T?.y || 0)]); setPivot(M, o, [v[0] + d[0], v[1] + d[1]]); } else setPivot(M, o, null);
+  xfPiv = null; stamp++; changed();
+}
+function xfPivot(b) { if (xfPivSel !== sel.join()) { xfPiv = null; xfPivSel = sel.join(); } if (xfPiv) return xfPiv; const o = soloPiv(); if (o?.pivot) return pivotNow(o); return [(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2]; }
 function xfHandles(b) { let [X0, Y0] = toS(b.x0, b.y0), [X1, Y1] = toS(b.x1, b.y1); const grow = (a, z) => { const m = (a + z) / 2, h = Math.max(36, (z - a) / 2); return [m - h, m + h]; }; [X0, X1] = grow(X0, X1); [Y0, Y1] = grow(Y0, Y1); // peças pequenas: alças com espaço para o dedo e a caneta
   const mx = (X0 + X1) / 2, my = (Y0 + Y1) / 2; return { c: [[X0, Y0], [X1, Y0], [X1, Y1], [X0, Y1]], e: [[mx, Y0], [X1, my], [mx, Y1], [X0, my]], rot: [mx, Y0 - 34], piv: toS(...xfPivot(b)) }; }
 function xfOverlay() {
@@ -381,7 +389,7 @@ function startXf(m0, ps, e) {
   if (d2(H.piv) < 81) hit = { k: 'piv' }; else if (d2(H.rot) < R2 * 1.5) hit = { k: 'rot' };
   else { const ci = H.c.findIndex((q) => d2(q) < R2); if (ci >= 0) hit = { k: 'c', i: ci }; else { const ei = H.e.findIndex((q) => d2(q) < R2); if (ei >= 0) hit = { k: 'e', i: ei }; } }
   if (!hit) { const [X0, Y0] = H.c[0], [X1, Y1] = H.c[2]; if (ps[0] > X0 - 8 && ps[0] < X1 + 8 && ps[1] > Y0 - 8 && ps[1] < Y1 + 8) hit = { k: 'move' }; else return pickAt(ps, m0, e); }
-  if (hit.k === 'piv') { drag = { move: (_, q) => { xfPiv = toM(q); xfPivSel = sel.join(); } }; return; }
+  if (hit.k === 'piv') { drag = { move: (_, q) => { xfPiv = toM(q); xfPivSel = sel.join(); }, end: () => { const o = soloPiv(); if (o && xfPiv) savePivot(o, xfPiv); } }; return; }
   const how = xfTargets(); if (!how) return;
   snap(); const piv = xfPivot(b), b0 = { ...b }; let last = m0, any = false;
   drag = { move: (_, q) => { const m = toM(q), G = gesture(hit, b0, piv, last, m); last = m; if (G) { xfDo(G, how); any = true; } }, end: () => { if (!any) undoL.pop(); syncKeys(); } };
@@ -402,7 +410,9 @@ function meshTool(o, p, m, e) {
     snap(); o.custom = true; const oldV = [...it.pts], oldT = o.tris, keep = [...Array(o.verts.length / 2).keys()].filter((i) => i !== near);
     o.verts = keep.flatMap((i) => [o.verts[i * 2], o.verts[i * 2 + 1]]); o.uv = keep.flatMap((i) => [o.uv[i * 2], o.uv[i * 2 + 1]]);
     const nv = keep.flatMap((i) => [oldV[i * 2], oldV[i * 2 + 1]]); o.tris = tri(nv, (cx, cy) => !!locate(oldV, oldT, cx, cy));
-    remapMeshForms(o, keep.map((i) => ({ i }))); vsel.clear(); rebuild(); changed(); return;
+    remapMeshForms(o, keep.map((i) => ({ i })));
+    for (const g of M.glue || []) for (const s of [0, 1]) if ((s ? g.b : g.a) === o.id) g.pairs = g.pairs.filter((q) => q[s] !== near).map((q) => { const r = [...q]; if (r[s] > near) r[s]--; return r; });
+    if (M.glue) M.glue = M.glue.filter((g) => g.pairs.length); vsel.clear(); rebuild(); changed(); return;
   }
   if (meshSub === 'add' && near < 0) {
     snap(); o.custom = true; const oldV = [...it.pts], oldT = o.tris, n = o.verts.length / 2, loc = Float64Array.from(m); if (o.parent) inverseTo(ev, o.parent, loc);
@@ -493,7 +503,7 @@ function toolOpts(o) {
   if (tool === 'brush') o.replaceChildren(el('label', {}, 'Tamanho', el('input', { type: 'range', min: 10, max: 300, value: brush.r, oninput: (e) => { brush.r = +e.target.value; } })), el('label', {}, 'Força', el('input', { type: 'range', min: 0.05, max: 1, step: 0.05, value: brush.s, oninput: (e) => { brush.s = +e.target.value; } })), symB(), lockB(), edgeB(), ak);
   else if (tool === 'mesh') o.replaceChildren(...[['add', 'Pôr ponto'], ['move', 'Mover / laço'], ['del', 'Tirar ponto'], ['tri', 'Ligar 3 pontos'], ['untri', 'Tirar triângulo']].map(([k, t]) => el('button', { pressed: meshSub === k, onclick: () => { meshSub = k; opts(); } }, t)), el('button', { onclick: () => remeshSel(1) }, icon('wand'), 'Malha automática'), el('button', { onclick: () => smoothMesh() }, 'Suavizar'));
   else if (tool === 'pts') o.replaceChildren(ms, el('button', { onclick: () => { const h = handlesOf(prim()); if (h) for (let i = 0; i < h.length / 2; i++) vsel.add(i); } }, 'Todos'), el('button', { onclick: () => vsel.clear() }, 'Nenhum'), symB(), lockB(), edgeB(), ak);
-  else if (tool === 'xf') o.replaceChildren(ms, ...[['scale', 'Escala'], ['skew', 'Inclinar'], ['distort', 'Distorcer cantos']].map(([k, t]) => el('button', { pressed: xfMode === k, onclick: () => { xfMode = k; opts(); } }, t)), el('button', { pressed: xfLock, label: 'Cantos mantêm a proporção', onclick: () => { xfLock = !xfLock; opts(); } }, xfLock ? '🔒 Proporção' : '🔓 Proporção'), el('button', { onclick: () => xfTurn(-15) }, '↺ 15°'), el('button', { onclick: () => xfTurn(15) }, '↻ 15°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('button', { onclick: () => xfTurn(0, 1, [-1, 1]) }, '⇋'), el('button', { onclick: () => { xfPiv = null; } }, 'Pivô no centro'));
+  else if (tool === 'xf') o.replaceChildren(ms, ...[['scale', 'Escala'], ['skew', 'Inclinar'], ['distort', 'Distorcer cantos']].map(([k, t]) => el('button', { pressed: xfMode === k, onclick: () => { xfMode = k; opts(); } }, t)), el('button', { pressed: xfLock, label: 'Cantos mantêm a proporção', onclick: () => { xfLock = !xfLock; opts(); } }, xfLock ? '🔒 Proporção' : '🔓 Proporção'), el('button', { onclick: () => xfTurn(-15) }, '↺ 15°'), el('button', { onclick: () => xfTurn(15) }, '↻ 15°'), el('button', { onclick: () => xfTurn(0, 1.1) }, 'Maior'), el('button', { onclick: () => xfTurn(0, 1 / 1.1) }, 'Menor'), el('button', { onclick: () => xfTurn(0, 1, [-1, 1]) }, '⇋'), el('button', { onclick: () => { const o = soloPiv(); xfPiv = null; if (o?.pivot) { savePivot(o, null); toast('Pivô de volta ao centro da peça.'); } } }, 'Pivô no centro'));
   else if (tool === 'path') o.replaceChildren(el('label', {}, 'Espessura', el('input', { type: 'range', min: 2, max: 80, value: pathOpt.w, oninput: (e) => { pathOpt.w = +e.target.value; } })), el('label', { className: 'row', css: 'gap:4px' }, 'Cor', el('input', { type: 'color', value: pathOpt.color, oninput: (e) => { pathOpt.color = e.target.value; } })), el('span', { css: 'font-size:12.5px;font-weight:700' }, 'Desenhe um traço: vira uma peça em faixa (ArtPath) que dobra pelos pontos do meio.'));
   else if (tool === 'rot') o.replaceChildren(el('span', { css: 'font-size:13.5px;font-weight:700' }, 'Toque onde fica o pivô (a junta) das peças escolhidas.'));
   else o.replaceChildren(ms, el('button', { onclick: () => { sel = M.meshes.map((x) => x.id); ui(); } }, 'Todas as peças'), el('button', { onclick: () => { sel = []; ui(); } }, 'Nenhuma'));
@@ -566,7 +576,7 @@ async function remeshSel(k) {
   const ms = sel.map(obj).filter(isMesh); if (!ms.length) return toast('Escolha uma peça com imagem.');
   if (ms.some((x) => Object.keys(x.keys).length || x.custom) && !(await confirmBox('Refazer a malha?', (ms.some((x) => x.custom) ? 'Há malha personalizada: ela será trocada pela automática. ' : '') + 'As formas guardadas nas chaves destas peças serão perdidas. Dá para desfazer.', 'Refazer'))) return;
   snap(); const b = busy('Refazendo a malha…');
-  try { for (const x of ms) { const par = x.parent; await S.remesh(M, x, k); delete x.custom; delete x.skin; if (M.glue) M.glue = M.glue.filter((g) => g.a !== x.id && g.b !== x.id); if (par) reparent(M, x, par); } rebuild(); R.prune([]); vsel.clear(); changed(); }
+  try { for (const x of ms) { const par = x.parent; await S.remesh(M, x, k); delete x.combo; delete x.custom; delete x.skin; if (M.glue) M.glue = M.glue.filter((g) => g.a !== x.id && g.b !== x.id); if (par) reparent(M, x, par); } rebuild(); R.prune([]); vsel.clear(); changed(); }
   catch (e) { toast(e.message); } b.done(); ui();
 }
 
@@ -651,13 +661,28 @@ async function keywordsDialog() {
   await ask('Palavras-chave dos objetos', (c) => [el('p', { className: 'soft', css: 'margin-top:6px;font-size:13.5px' }, 'O app reconhece o que cada camada ou parâmetro controla por estas palavras, em português e inglês. Use uma delas no nome da camada (ex.: "laço esquerdo", "cape") e o rig automático e o Novo parâmetro acham a peça sozinhos. Você sempre confirma antes de algo se mexer.'), box, imp,
     el('div', { className: 'row' }, el('button', { className: 'primary', onclick: add }, icon('plus'), 'Novo tipo'), el('button', { onclick: () => deliver(K.exportLibrary(), 'palavras-chave.json') }, 'Exportar'), el('button', { onclick: () => imp.click() }, 'Importar'), el('button', { onclick: async () => { if (await confirmBox('Voltar ao original?', 'Suas palavras e tipos novos serão apagados.', 'Voltar')) { K.resetLibrary(); draw(); } } }, 'Original'), el('button', { onclick: () => c() }, 'Fechar'))]);
 }
+// Curva entre dois keyforms com alças arrastáveis. d.curve = [x1, y1, x2, y2]; x de 0 a 1, y de -0,5 a 1,5 (passa do ponto).
+function curveEditor(d, onDrag) {
+  const W = 320, H = 220, m = 60, X = (x) => 30 + x * (W - 60), Y = (y) => H - m - y * (H - 2 * m), cv = el('canvas', { width: W * 2, height: H * 2, id: 'curve-ed', label: 'Curva de interpolação', css: `display:block;width:100%;max-width:${W}px;margin-top:8px;border-radius:10px;background:#edf3f6;touch-action:none` }), g = cv.getContext('2d');
+  const C = () => d.curve || [0.42, 0, 0.58, 1], txt = el('input', { type: 'text', value: C().join(' '), oninput: (e) => { const n = e.target.value.trim().split(/[\s,;]+/).map(Number); if (n.length === 4 && n.every((x) => isFinite(x))) { d.curve = n.map((x, i) => (i % 2 ? clamp(x, -0.5, 1.5) : clamp(x, 0, 1))); draw(); } } });
+  const draw = () => {
+    const c = C(), bez = d.interp === 'bezier'; g.setTransform(2, 0, 0, 2, 0, 0); g.clearRect(0, 0, W, H); g.lineWidth = 1; g.strokeStyle = 'rgba(34,29,51,.25)'; g.strokeRect(X(0), Y(1), X(1) - X(0), Y(0) - Y(1));
+    g.strokeStyle = '#c81f42'; g.lineWidth = 2.5; g.beginPath(); for (let i = 0; i <= 100; i++) { const y = i === 100 && d.interp !== 'step' ? 1 : ease({ interp: d.interp, curve: c }, Math.min(i / 100, 0.9999)); g[i ? 'lineTo' : 'moveTo'](X(i / 100), Y(y)); } if (d.interp === 'step') g.lineTo(X(1), Y(1)); g.stroke();
+    g.globalAlpha = bez ? 1 : 0.35; g.strokeStyle = '#221d33'; g.lineWidth = 1.5; for (const [k, ax, ay] of [[0, 0, 0], [2, 1, 1]]) { g.beginPath(); g.moveTo(X(ax), Y(ay)); g.lineTo(X(c[k]), Y(c[k + 1])); g.stroke(); g.fillStyle = '#2ba084'; g.beginPath(); g.arc(X(c[k]), Y(c[k + 1]), 8, 0, 7); g.fill(); g.stroke(); } g.globalAlpha = 1;
+  };
+  let h = -1; const at = (e) => { const r = cv.getBoundingClientRect(); return [((e.clientX - r.left) * W) / r.width, ((e.clientY - r.top) * H) / r.height]; };
+  cv.onpointerdown = (e) => { const [x, y] = at(e), c = C(), q = [0, 2].map((k) => Math.hypot(X(c[k]) - x, Y(c[k + 1]) - y)); h = Math.min(...q) > 26 ? -1 : q[0] <= q[1] ? 0 : 2; if (h >= 0) { cv.setPointerCapture(e.pointerId); onDrag(); draw(); } };
+  cv.onpointermove = (e) => { if (h < 0) return; const [x, y] = at(e), c = [...C()]; c[h] = +clamp((x - 30) / (W - 60), 0, 1).toFixed(3); c[h + 1] = +clamp((H - m - y) / (H - 2 * m), -0.5, 1.5).toFixed(3); d.curve = c; txt.value = c.join(' '); draw(); };
+  cv.onpointerup = cv.onpointercancel = () => { h = -1; }; draw(); return { cv, txt, draw };
+}
 async function editParam(p) {
   const d = p ? { ...p } : { id: 'ParamMeu' + (M.params.length + 1), name: 'Meu parâmetro', min: -1, max: 1, def: 0, group: 'meus' };
   const r = await ask(p ? 'Parâmetro' : 'Novo parâmetro', (c) => {
     const f = (k, l, t = 'text') => field(l, el('input', { type: t, value: d[k], step: 'any', oninput: (e) => { d[k] = t === 'number' ? +e.target.value : e.target.value; } }));
+    let interpSel; const curve = curveEditor(d, () => { d.interp = 'bezier'; interpSel.value = 'bezier'; });
     return [f('name', 'Nome'), !p && f('id', 'ID (para exportar, sem espaços)'), el('div', { css: 'display:grid;grid-template-columns:repeat(3,1fr);gap:8px' }, f('min', 'Mínimo', 'number'), f('def', 'Padrão', 'number'), f('max', 'Máximo', 'number')), f('group', 'Grupo'),
-      field('Interpolação entre as chaves', select(Object.entries(INTERP), d.interp || 'linear', (v) => { d.interp = v; })),
-      field('Curva Bézier (x1 y1 x2 y2, de 0 a 1)', el('input', { type: 'text', value: (d.curve || [0.42, 0, 0.58, 1]).join(' '), oninput: (e) => { const n = e.target.value.split(/[\s,;]+/).map(Number); if (n.length === 4 && n.every((x) => isFinite(x))) d.curve = n.map((x, i) => (i % 2 ? x : clamp(x, 0, 1))); } })),
+      field('Interpolação entre as chaves', interpSel = select(Object.entries(INTERP), d.interp || 'linear', (v) => { d.interp = v; curve.draw(); })),
+      curve.cv, field('Curva Bézier (arraste as alças ou digite x1 y1 x2 y2)', curve.txt),
       el('div', { css: 'display:grid;grid-template-columns:1fr 1fr;gap:8px' }, field('Peso (blend shape)', el('input', { type: 'number', step: 0.05, value: d.weight ?? 1, oninput: (e) => { d.weight = +e.target.value; } })),
         field('Prioridade no VTuber', select([['auto', 'Normal'], ['tracking', 'Câmera vence'], ['manual', 'Manual vence']], d.prio || 'auto', (v) => { d.prio = v; }))),
       el('label', { className: 'row', css: 'margin-top:8px' }, el('input', { type: 'checkbox', checked: !!d.repeat, onchange: (e) => { d.repeat = e.target.checked; } }), 'Repetir (cíclico: depois do máximo volta ao mínimo)'),
@@ -826,7 +851,7 @@ function stopMotion() { moPlay = null; if (moAudio) { moAudio.pause(); URL.revok
 function motion3(m) {
   const curves = Object.entries(m.tracks).map(([id, l]) => ({ Target: 'Parameter', Id: id, Segments: A.motion3Segments(l) }));
   const pts = Object.values(m.tracks).reduce((a, l) => a + l.length, 0);
-  return { Version: 3, Meta: { Duration: m.dur, Fps: m.fps, Loop: true, AreBeziersRestricted: true, CurveCount: curves.length, TotalSegmentCount: pts - curves.length, TotalPointCount: pts + 2 * Object.values(m.tracks).reduce((a, l) => a + l.slice(0, -1).filter((k) => k[2] === 's').length, 0), UserDataCount: 0, TotalUserDataSize: 0 }, Curves: curves };
+  return { Version: 3, Meta: { Duration: m.dur, Fps: m.fps, Loop: true, AreBeziersRestricted: !Object.values(m.tracks).some((l) => l.slice(0, -1).some((k) => k[2] === 'b')), CurveCount: curves.length, TotalSegmentCount: pts - curves.length, TotalPointCount: pts + 2 * Object.values(m.tracks).reduce((a, l) => a + l.slice(0, -1).filter((k) => k[2] === 's' || k[2] === 'b').length, 0), UserDataCount: 0, TotalUserDataSize: 0 }, Curves: curves };
 }
 async function motionVideo(m, bgc) {
   const { canFilm, makeFilm } = await import('../film.js'); if (!canFilm()) return toast('Abra pelo Chrome atualizado para gerar vídeo.');
@@ -1021,23 +1046,30 @@ async function motionEditor(mo) {
   let pid = ids[0], t0 = 0, t1 = mo.dur, cursor = 0, pmode = 'keep', dr = null;
   const W = 640, H = 200, cv = el('canvas', { width: W, height: H, css: 'width:100%;border-radius:10px;background:#edf3f6;touch-action:none' }), g = cv.getContext('2d'), info = el('p', { className: 'soft', css: 'font-size:12.5px;margin:4px 0' });
   const tr = () => mo.tracks[pid], par = () => P(pid) || { min: -1, max: 1, def: 0 }, X = (t) => (t / mo.dur) * W, Y = (v) => H - 10 - ((v - par().min) / (par().max - par().min || 1)) * (H - 20);
+  // Alças das curvas Bézier: [índice do keyframe, 0 ou 2, x, y na tela]. Trechos muito curtos não mostram alças.
+  const grips = () => tr().flatMap((a, i, l) => { const b = l[i + 1]; if (a[2] !== 'b' || !b || X(b[0]) - X(a[0]) < 24) return []; return [0, 2].map((k) => [i, k, X(a[0] + a[3][k] * (b[0] - a[0])), Y(a[1] + a[3][k + 1] * (b[1] - a[1]))]); });
   const draw = () => {
     g.clearRect(0, 0, W, H); g.fillStyle = 'rgba(200,31,66,.12)'; g.fillRect(X(t0), 0, X(t1) - X(t0), H); g.fillStyle = '#221d33'; g.fillRect(X(cursor), 0, 1.5, H);
     const l = tr(); g.strokeStyle = '#c81f42'; g.lineWidth = 2; g.beginPath(); for (let x = 0; x <= W; x += 2) { const v = A.sampleTrack(l, (x / W) * mo.dur); x ? g.lineTo(x, Y(v)) : g.moveTo(x, Y(v)); } g.stroke();
     g.fillStyle = '#221d33'; if (l.length < 200) for (const [t, v] of l) g.fillRect(X(t) - 3, Y(v) - 3, 6, 6);
+    for (const [i, k, x, y] of grips()) { const a = l[k ? i + 1 : i]; g.strokeStyle = '#2ba084'; g.lineWidth = 1.5; g.beginPath(); g.moveTo(X(a[0]), Y(a[1])); g.lineTo(x, y); g.stroke(); g.fillStyle = '#2ba084'; g.beginPath(); g.arc(x, y, 7, 0, 7); g.fill(); }
     info.textContent = `${tr().length} keyframes · trecho ${t0.toFixed(2)}–${t1.toFixed(2)} s · cursor ${cursor.toFixed(2)} s` + (kfClip ? ` · copiado: ${kfClip.keys.length} de ${P(kfClip.from)?.name || kfClip.from}` : '');
   };
   const tAt = (e) => { const r = cv.getBoundingClientRect(); return clamp(((e.clientX - r.left) / r.width) * mo.dur, 0, mo.dur); };
   cv.onpointerdown = (e) => {
     cv.setPointerCapture(e.pointerId); const r = cv.getBoundingClientRect(), px = (e.clientX - r.left) * (W / r.width), py = (e.clientY - r.top) * (H / r.height), l = tr();
     const k = l.findIndex(([t, v]) => Math.abs(X(t) - px) < 8 && Math.abs(Y(v) - py) < 8);
-    if (k >= 0) { snap(); dr = { k }; } else { const t = tAt(e); dr = { a: t }; cursor = t; t0 = t1 = t; } draw();
+    const gr = grips().find(([, , x, y]) => Math.hypot(x - px, y - py) < 14);
+    if (gr && !(k >= 0 && Math.hypot(gr[2] - px, gr[3] - py) > 7)) { snap(); dr = { i: gr[0], h: gr[1] }; } else if (k >= 0) { snap(); dr = { k }; } else { const t = tAt(e); dr = { a: t }; cursor = t; t0 = t1 = t; } draw();
   };
-  cv.onpointermove = (e) => { if (!dr) return; if (dr.k !== undefined) { const r = cv.getBoundingClientRect(), py = (e.clientY - r.top) * (H / r.height), p = par(); tr()[dr.k][1] = +clamp(p.min + ((H - 10 - py) / (H - 20)) * (p.max - p.min), p.min, p.max).toFixed(4); } else { const t = tAt(e); t0 = Math.min(dr.a, t); t1 = Math.max(dr.a, t); } draw(); };
-  cv.onpointerup = () => { if (dr?.k !== undefined) changed(); dr = null; };
+  cv.onpointermove = (e) => { if (!dr) return; if (dr.h !== undefined) {
+    const l = tr(), a = l[dr.i], b = l[dr.i + 1], r = cv.getBoundingClientRect(), py = (e.clientY - r.top) * (H / r.height), p = par(), v = clamp(p.min + ((H - 10 - py) / (H - 20)) * (p.max - p.min), p.min, p.max), dv = b[1] - a[1];
+    a[3][dr.h] = +clamp((tAt(e) - a[0]) / (b[0] - a[0] || 1), 0, 1).toFixed(4); if (Math.abs(dv) > 1e-6) a[3][dr.h + 1] = +((v - a[1]) / dv).toFixed(4);
+  } else if (dr.k !== undefined) { const r = cv.getBoundingClientRect(), py = (e.clientY - r.top) * (H / r.height), p = par(); tr()[dr.k][1] = +clamp(p.min + ((H - 10 - py) / (H - 20)) * (p.max - p.min), p.min, p.max).toFixed(4); } else { const t = tAt(e); t0 = Math.min(dr.a, t); t1 = Math.max(dr.a, t); } draw(); };
+  cv.onpointerup = () => { if (dr?.k !== undefined || dr?.h !== undefined) changed(); dr = null; };
   const act = (f) => () => { snap(); f(); changed(); draw(); };
   await ask('Timeline: ' + mo.name, (c) => [
-    el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:4px' }, 'Keyframes são valores no tempo (diferente de copiar o ponto/keyform de um parâmetro). Arraste no fundo para escolher um trecho; arraste um ponto para mudar o valor.'),
+    el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:4px' }, 'Keyframes são valores no tempo (diferente de copiar o ponto/keyform de um parâmetro). Arraste no fundo para escolher um trecho; arraste um ponto para mudar o valor; nas curvas Bézier, arraste as alças verdes.'),
     field('Trilha (parâmetro)', select(ids.map((id) => [id, P(id)?.name || id]), pid, (v) => { pid = v; draw(); })), cv, info,
     el('div', { className: 'row' }, el('button', { onclick: () => { kfClip = { from: pid, keys: A.copyKeys(tr(), t0, t1) }; draw(); toast(`${kfClip.keys.length} keyframe(s) copiados.`); } }, 'Copiar'),
       el('button', { onclick: act(() => { kfClip = { from: pid, keys: A.cutKeys(tr(), t0, t1) }; }) }, 'Recortar'),
@@ -1046,7 +1078,7 @@ async function motionEditor(mo) {
     el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: act(() => A.moveKeys(tr(), t0, t1, -0.1, mo.dur)) }, '◂ 0,1 s'), el('button', { onclick: act(() => A.moveKeys(tr(), t0, t1, 0.1, mo.dur)) }, '0,1 s ▸'),
       el('button', { onclick: act(() => { const l = tr(), k = A.simplify(l, (par().max - par().min) * 0.004); l.splice(0, l.length, ...k); }) }, 'Simplificar'),
       el('button', { onclick: act(() => { for (const id of Object.keys(mo.tracks)) { const l = mo.tracks[id], k = A.simplify(l, ((P(id)?.max ?? 1) - (P(id)?.min ?? 0)) * 0.004); l.splice(0, l.length, ...k); } }) }, 'Simplificar todas'),
-      ...[['l', 'Linear'], ['s', 'Suave (Bézier)'], ['c', 'Degrau']].map(([k, n]) => el('button', { onclick: act(() => A.setInterp(tr(), t0, t1, k)) }, n)),
+      ...[['l', 'Linear'], ['s', 'Suave'], ['b', 'Bézier com alças'], ['c', 'Degrau']].map(([k, n]) => el('button', { onclick: act(() => { A.setInterp(tr(), t0, t1, k); if (k === 'b' && !grips().length) toast('Os keyframes estão muito juntos para mostrar as alças: toque em Simplificar antes.', 5000); }) }, n)),
       el('button', { className: 'danger', onclick: act(() => { const l = tr(), keep = l.filter(([t]) => t < t0 - 1e-6 || t > t1 + 1e-6); l.splice(0, l.length, ...(keep.length ? keep : [l[0]])); }) }, 'Apagar trecho')),
     el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { onclick: () => { snap(); M.motions.push({ ...structuredClone(mo), id: 'mo-' + uid(), name: mo.name + ' (espelhado)', tracks: A.mirrorMotion(M, mo) }); changed(); toast('Movimento espelhado criado.'); } }, '⇋ Espelhar movimento'), el('button', { className: 'primary', onclick: () => c() }, 'Fechar'))]);
   right();
@@ -1092,7 +1124,8 @@ function hitAt(m) {
 
 
 // ====================== Malhas personalizadas: triangulação manual, copiar/colar, espelhar, duplicar, suavizar ======================
-let meshClip = null, triBuf = [];
+let meshClip = null, triBuf = [], glueLost = 0;
+const glueMsg = () => (glueLost ? ' O Glue saiu: nenhum ponto novo encosta na outra peça.' : '');
 function triTool(o, it, m) {
   if (meshSub === 'untri') {
     const at = locate(it.pts, o.tris, m[0], m[1]); if (!at) return; if (o.tris.length <= 3) return toast('A malha precisa de pelo menos um triângulo.');
@@ -1114,15 +1147,16 @@ function uvAt(o, oldV, oldT, oldUv, x, y) {
 function setGeometry(o, verts, tris) {
   const oldV = o.verts, oldT = o.tris, oldUv = o.uv, map = [], uv = [];
   for (let i = 0; i < verts.length; i += 2) { const x = verts[i], y = verts[i + 1], at = locate(oldV, oldT, x, y); map.push(at ? { tri: at.tri, w: at.w } : { i: nearestVertex(oldV, x, y, 1e9) }); uv.push(...uvAt(o, oldV, oldT, oldUv, x, y)); }
-  remapMeshForms(o, map); o.verts = verts; o.tris = tris; o.uv = uv; o.custom = true; delete o.skin; if (M.glue) M.glue = M.glue.filter((g) => g.a !== o.id && g.b !== o.id);
+  remapMeshForms(o, map); o.verts = verts; o.tris = tris; o.uv = uv; o.custom = true; // o Skinning é reamostrado em remapMeshForms; o Glue procura de novo os pontos encostados
+  glueLost = 0; M.glue = (M.glue || []).filter((g) => { if (g.a !== o.id && g.b !== o.id) return true; const a = obj(g.a), b = obj(g.b), pairs = a && b ? gluePairs(M, a, b, 8) : []; if (!pairs.length) { glueLost++; return false; } g.pairs = pairs; return true; });
 }
 const bboxOf = (v) => { let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; for (let i = 0; i < v.length; i += 2) { x0 = Math.min(x0, v[i]); x1 = Math.max(x1, v[i]); y0 = Math.min(y0, v[i + 1]); y1 = Math.max(y1, v[i + 1]); } return { x0, y0, w: x1 - x0 || 1, h: y1 - y0 || 1 }; };
 function copyMesh(o) { const b = bboxOf(o.verts); return { v: o.verts.map((x, i) => (i % 2 ? (x - b.y0) / b.h : (x - b.x0) / b.w)), t: [...o.tris], name: o.name }; }
 function pasteMesh(o) {
   if (!meshClip) return; snap(); const b = bboxOf(o.verts); setGeometry(o, meshClip.v.map((u, i) => (i % 2 ? b.y0 + u * b.h : b.x0 + u * b.w)), [...meshClip.t]);
-  vsel.clear(); afterEdit(`Malha de ${meshClip.name} colada (encaixada no tamanho desta peça).`);
+  vsel.clear(); afterEdit(`Malha de ${meshClip.name} colada (encaixada no tamanho desta peça).` + glueMsg());
 }
-function mirrorMesh(o) { snap(); const b = bboxOf(o.verts), cx = b.x0 + b.w / 2; setGeometry(o, o.verts.map((x, i) => (i % 2 ? x : 2 * cx - x)), [...o.tris]); vsel.clear(); afterEdit('Malha espelhada (a imagem continua igual; os pontos ficaram simétricos).'); }
+function mirrorMesh(o) { snap(); const b = bboxOf(o.verts), cx = b.x0 + b.w / 2; setGeometry(o, o.verts.map((x, i) => (i % 2 ? x : 2 * cx - x)), [...o.tris]); vsel.clear(); afterEdit('Malha espelhada (a imagem continua igual; os pontos ficaram simétricos).' + glueMsg()); }
 function dupPiece(o) { snap(); const c = structuredClone(o); c.id = 'm-' + uid(); c.name = o.name + ' (cópia)'; c.z = o.z + 1; delete c.hit; M.meshes.push(c); sel = [c.id]; afterEdit('Peça duplicada (mesma imagem, malha e chaves).'); }
 function smoothMesh() {
   const o = prim(); if (!isMesh(o)) return toast('Escolha uma peça com imagem.'); const n = o.verts.length / 2, nb = Array.from({ length: n }, () => new Set()), t = o.tris, tex = texOf(o);

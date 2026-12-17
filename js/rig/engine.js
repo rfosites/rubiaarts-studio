@@ -96,6 +96,20 @@ export function linT(t) { const r = (t.r * Math.PI) / 180, c = Math.cos(r), s = 
 // Pivô (no espaço de repouso do objeto): o.pivot, ou o centro da forma de repouso.
 export function pivotOf(o) { if (o.pivot) return o.pivot; if (o.type === 'warp') return [o.rect.x + o.rect.w / 2, o.rect.y + o.rect.h / 2]; let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity; const v = o.verts; for (let i = 0; i < v.length; i += 2) { x0 = Math.min(x0, v[i]); x1 = Math.max(x1, v[i]); y0 = Math.min(y0, v[i + 1]); y1 = Math.max(y1, v[i + 1]); } return [(x0 + x1) / 2, (y0 + y1) / 2]; }
 export function applyT(o, t, p) { if (isIdT(t)) return null; const L = linT(t), [px, py] = pivotOf(o); for (let i = 0; i < p.length; i += 2) { const x = p[i] - px, y = p[i + 1] - py; p[i] = px + t.x + L[0] * x + L[1] * y; p[i + 1] = py + t.y + L[2] * x + L[3] * y; } return L; }
+// Troca o pivô da peça (q no espaço de repouso; null = centro) sem mexer no desenho: a posição de cada keyform é
+// compensada por (L - 1)·(novo - antigo). Exato em cada keyform e em cada ponto da grade 2D; entre eles muda só o arco do giro.
+export function setPivot(m, o, q) {
+  if (o.type === 'rot') return; const P = [...pivotOf(o)], old = o.pivot; if (q) o.pivot = [q[0], q[1]]; else delete o.pivot;
+  const N = pivotOf(o), dx = N[0] - P[0], dy = N[1] - P[1]; if (!dx && !dy) { if (q && old) o.pivot = old; return; }
+  const par = new Map(m.params.map((p) => [p.id, p])), wOf = (id) => par.get(id)?.weight ?? 1, off = (t) => { const L = linT(t); return [(L[0] - 1) * dx + L[1] * dy, L[2] * dx + (L[3] - 1) * dy]; };
+  const at = (pid, v) => { const k = o.keys[pid]; if (!k) return T0(); const [i, u] = seg(k.at, v); return lerpT(null, lerpT(k.forms[i].t, u ? k.forms[i + 1].t : null, u ? ease(par.get(pid), u) : 0), wOf(pid)) || T0(); };
+  // primeiro as combinações: elas dependem dos keyforms de cada parâmetro ainda sem compensação
+  for (const c of Object.values(o.combo || {})) c.forms.forEach((f, n) => {
+    const a = at(c.a, c.ax[n % c.ax.length]), b = at(c.b, c.bx[Math.floor(n / c.ax.length)]), t = f.t || T0(), S = {}; for (const k of T_ADD) S[k] = a[k] + b[k] + (t[k] || 0); for (const k of T_MUL) S[k] = a[k] * b[k] * (t[k] ?? 1);
+    const s = off(S), oa = off(a), ob = off(b), x = s[0] - oa[0] - ob[0], y = s[1] - oa[1] - ob[1]; if (Math.abs(x) + Math.abs(y) > 1e-9) f.t = { ...t, x: t.x + x, y: t.y + y };
+  });
+  for (const pid in o.keys) { const w = wOf(pid); if (w) for (const f of o.keys[pid].forms) if (!isIdT(f.t)) { const [x, y] = off(lerpT(null, f.t, w)); f.t.x += x / w; f.t.y += y / w; } }
+}
 function lerpForm(a, b, t) {
   if (a.d) { const d = new Array(a.d.length); for (let i = 0; i < d.length; i++) d[i] = a.d[i] + (b.d[i] - a.d[i]) * t; const o = { d, op: a.op + (b.op - a.op) * t, z: a.z + (b.z - a.z) * t }, tt = lerpT(a.t, b.t, t); if (tt) o.t = tt; for (const c of ['mc', 'sc']) if (a[c] || b[c]) o[c] = [0, 1, 2].map((j) => (a[c]?.[j] || 0) + ((b[c]?.[j] || 0) - (a[c]?.[j] || 0)) * t); return o; }
   return { a: a.a + (b.a - a.a) * t, x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, s: a.s + (b.s - a.s) * t };
@@ -282,13 +296,14 @@ export function canParent(m, obj, parentId) { let p = parentId, g = 0; while (p 
 // para que nada se mexa na tela. Só é exato com o deformador em repouso (como no Cubism).
 export function reparent(m, obj, parentId) {
   if (!canParent(m, obj, parentId)) return false;
-  const ev = new Evaluator(m); ev.run(ev.defaults());
+  const ev = new Evaluator(m), piv = obj.pivot; ev.run(ev.defaults());
   const pts = obj.type === 'warp' ? warpRest(obj) : obj.type === 'rot' ? Float64Array.from([obj.x, obj.y]) : Float64Array.from(obj.verts);
   if (obj.parent) ev.toModel(obj.parent, pts); // agora em espaço do modelo
   if (parentId) inverseTo(ev, parentId, pts);
   if (obj.type === 'warp') { const xs = [], ys = []; for (let i = 0; i < pts.length; i += 2) { xs.push(pts[i]); ys.push(pts[i + 1]); } const x = Math.min(...xs), y = Math.min(...ys); obj.rect = { x, y, w: Math.max(...xs) - x || 1, h: Math.max(...ys) - y || 1 }; }
   else if (obj.type === 'rot') { obj.x = pts[0]; obj.y = pts[1]; }
   else obj.verts = Array.from(pts);
+  if (piv) { const q = Float64Array.from(piv); if (obj.parent) ev.toModel(obj.parent, q); if (parentId) inverseTo(ev, parentId, q); obj.pivot = [...q]; }
   obj.parent = parentId || null; return true;
 }
 // Inversa numérica (Newton) do caminho até o modelo: espaço do modelo -> espaço de repouso de `id`.
@@ -315,6 +330,7 @@ export function dropParam(m, pid) {
 }
 // Ajusta as formas guardadas quando a malha ganha ou perde vértices.
 export function remapMeshForms(mesh, map) { // map[iNovo] = { i: índice antigo } ou { tri: [i,j,k], w: [a,b,c] }
+  if (mesh.skin) { const nb = mesh.skin.bones.length, W = mesh.skin.w, w = []; for (const m of map) for (let b = 0; b < nb; b++) w.push(m.i !== undefined ? W[m.i * nb + b] || 0 : m.tri.reduce((s, v, k) => s + (W[v * nb + b] || 0) * m.w[k], 0)); mesh.skin.w = w; }
   for (const f of [...Object.values(mesh.keys).flatMap((k) => k.forms), ...Object.values(mesh.combo || {}).flatMap((c) => c.forms)]) {
     const old = f.d, d = [];
     for (const m of map) {
