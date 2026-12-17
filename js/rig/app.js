@@ -19,7 +19,9 @@ import * as A from './advanced.js';
 import { applyOver, commit, texturesOf, activeLook } from './override.js';
 import { History } from '../history.js';
 import { alphaMask, autoMesh, uncovered } from './mesh.js';
-import { setOpacityKey } from './engine.js';
+import { versionsMenu, autoVersion } from '../backup.js';
+import { diagnose } from './diag.js';
+import { setOpacityKey, VISEME_DEFAULTS } from './engine.js';
 import { INTERP, gluePairs, autoSkin, T0, pivotOf, setPivot, ease } from './engine.js';
 
 const gl = $('#gl'), ov = $('#ov'), og = ov.getContext('2d'), area = $('#area');
@@ -63,7 +65,7 @@ async function showLib() {
       models.length ? el('h2', {}, 'Suas personagens') : null,
       el('div', { className: 'works' }, models.map((m) => el('div', { className: 'work card', css: 'padding:0;overflow:hidden' },
         el('button', { className: 'open', css: 'border:0;border-radius:0', onclick: () => openModel(m.id) }, el('img', { className: 'pic', src: m.thumb || 'icons/icon-192.png', alt: '' }), el('span', { className: 'cap' }, m.name, el('small', {}, `${m.meshes.length} peças, ${m.expressions.length} expressões`))),
-        el('div', { className: 'acts' }, el('button', { onclick: async () => { const c = await S.duplicateModel(m); toast('Cópia criada: ' + c.name); showLib(); } }, 'Copiar'), el('button', { className: 'danger', onclick: async () => { if (await confirmBox('Apagar ' + m.name + '?', 'A personagem e as imagens dela saem do tablet. Não dá para desfazer.')) { await S.deleteModel(m); showLib(); } } }, 'Apagar')))))));
+        el('div', { className: 'acts' }, el('button', { onclick: async () => { const c = await S.duplicateModel(m); toast('Cópia criada: ' + c.name); showLib(); } }, 'Copiar'), el('button', { onclick: () => versionsMenu('avatars', m.id, { after: showLib }) }, 'Versões'), el('button', { className: 'danger', onclick: async () => { if (await confirmBox('Apagar ' + m.name + '?', 'A personagem e as imagens dela saem do tablet. Não dá para desfazer.')) { await S.deleteModel(m); showLib(); } } }, 'Apagar')))))));
 }
 async function fromArte() {
   const works = (await db.all('works')).filter((w) => w.type === 'draw').sort((a, b) => b.updated - a.updated);
@@ -89,7 +91,7 @@ async function addArtNow(fs) {
 // ---------- abrir ----------
 function normalize(m) {
   m.parts ??= [{ id: 'p-root', name: 'Personagem', parent: null, visible: true, opacity: 1 }]; for (const k of ['meshes', 'deformers', 'physics', 'expressions', 'motions', 'ik', 'textures']) m[k] ??= [];
-  m.lipsync ??= { mode: 'vowel', gain: 1, smooth: 0.5, delay: 0, gate: 0.02, vis: {} }; m.auto ??= { blink: true, breath: true, blinkEvery: 4 }; m.seq ??= []; m.looks ??= []; m.view ??= { x: 0, y: 0, scale: 1 };
+  m.lipsync ??= { mode: 'vowel', gain: 1, smooth: 0.5, delay: 0, gate: 0.02, vis: {} }; m.auto ??= { blink: true, breath: true, blinkEvery: 4 }; m.lipsync.vis ??= {}; for (const [k, d] of Object.entries(VISEME_DEFAULTS)) m.lipsync.vis[k] ??= { ...d }; m.seq ??= []; m.looks ??= []; m.view ??= { x: 0, y: 0, scale: 1 };
   m.tracking ??= defaultTracking();
   return m;
 }
@@ -106,7 +108,7 @@ async function openModel(id) {
     if (tex.size < M.textures.length) toast('Algumas imagens desta personagem não estão no tablet.', 6000);
     ev = new Evaluator(M); rt = new RigRuntime(M); values = ev.defaults(); sel = []; vsel.clear(); active = null; editExp = null; curExp = null; mode = 'model'; tool = 'sel';
     $('#lib').hidden = true; $('#ed').hidden = false; document.body.classList.add('editing'); history.replaceState(null, '', 'rig.html?id=' + M.id);
-    resize(); fitView(); ui(); b.done(); if (back) { toast('Recuperei a última alteração, que não tinha sido salva.', 5000); changed(); }
+    setTimeout(() => M?.id === id && !$('#ed').hidden && autoVersion('avatars', id), 5000); resize(); fitView(); ui(); b.done(); if (back) { toast('Recuperei a última alteração, que não tinha sido salva.', 5000); changed(); }
   } catch (e) { console.error(e); b.done(); toast(e.message || 'Não consegui abrir.', 6000); showLib(); }
 }
 async function closeModel() { leaveCtx(); await saveNow(); await gcTextures(); await H.flush(); M = null; H = null; showLib(); }
@@ -173,7 +175,7 @@ function loop(t) {
     const only = solo && mode === 'model' && sel.length ? soloSet() : null;
     if (!same) R.draw(list, [view.k * DPR, 0, 0, view.k * DPR, view.x * DPR, view.y * DPR], { only, dim: 0.25 });
     perf.frame(performance.now() - t0, same);
-    overlay(); if (mode === 'test') meters(); if (moRec) recFrame();
+    overlay(); if (mode === 'test') meters(); if (mode === 'phys') drawPend(); if (moRec) recFrame();
   } catch (e) { console.error(e); }
 }
 requestAnimationFrame(loop);
@@ -575,8 +577,15 @@ function modelPanel() {
   if (!M.deformers.length) out.push(el('div', { className: 'box', css: 'margin:0 0 12px;background:#fff8dc' }, el('b', {}, 'Comece pelo rig automático'), el('p', { css: 'font-size:13.5px;margin:4px 0 8px' }, 'Ele monta cabeça, olhos, boca, sobrancelhas, corpo e cabelo com física, pelos nomes das camadas. Depois você ajusta cada forma.'), el('button', { className: 'primary', onclick: runAuto }, icon('wand'), 'Rig automático')));
   if (o) out.push(props(o));
   const ap = activeP(); if (ap && !editExp) out.push(keyBlock(ap));
-  out.push(paramsBlock());
+  out.push(paramsBlock(), el('div', { className: 'row', css: 'margin-top:14px' }, el('button', { onclick: diagMenu }, 'Procurar problemas')));
   return out;
+}
+// Lista de problemas do rig. Tocar numa linha mostra o lugar; nada é corrigido sozinho.
+async function diagMenu() {
+  const b = busy('Examinando…'); await new Promise((r) => setTimeout(r, 30)); let L; try { L = diagnose(M); } finally { b.done(); } const erros = L.filter((x) => x.level === 'erro').length;
+  const x = await ask('Problemas encontrados', (c) => [el('p', { css: 'margin-top:8px;font-size:14px' }, L.length ? `${erros} erro(s) e ${L.length - erros} aviso(s). Toque para ver no desenho. Nada é alterado.` : 'Não encontrei problemas.'), el('div', { css: 'max-height:40dvh;overflow:auto;margin-top:8px' }, L.slice(0, 200).map((q) => el('button', { css: 'display:block;width:100%;text-align:left;margin-bottom:5px;font-size:13.5px;border-left:8px solid ' + (q.level === 'erro' ? '#c81f42' : '#ffd23f'), onclick: () => c(q) }, q.text))),
+    el('details', { css: 'margin-top:8px' }, el('summary', { css: 'font-weight:800' }, 'O que cada parâmetro move'), el('div', { css: 'max-height:30dvh;overflow:auto;font-size:13.5px' }, M.params.filter((p) => L.influence.has(p.id)).map((p) => el('p', { css: 'margin:4px 0' }, el('b', {}, p.name + ': '), [...L.influence.get(p.id)].map((i) => M.meshes.find((o) => o.id === i)?.name).filter(Boolean).join(', '))))), el('div', { className: 'row' }, el('button', { className: 'primary', onclick: () => c() }, 'Fechar'))]);
+  if (!x) return; if (x.obj) { sel = [x.obj]; vsel.clear(); } if (x.param) { active = x.param; values = ev.defaults(); if (x.value != null) values[x.param] = x.value; } ui();
 }
 async function runAuto() {
   if (M.deformers.length && !(await confirmBox('Refazer o rig automático?', 'Os deformadores, as chaves e a física atuais serão trocados pelos do rig automático. Expressões continuam. Dá para desfazer.', 'Refazer'))) return;
@@ -795,17 +804,29 @@ function seqBlock() {
 }
 
 // ---------- física ----------
+let physClip = null;
+function drawPend() { // a corrente de cada grupo, ao vivo
+  for (const c of document.querySelectorAll('canvas.pend')) {
+    const ph = M.physics.find((x) => x.id === c.dataset.ph), s = ph && rt.phys.st.get(ph.id); if (!s) continue; const W = (c.width = c.clientWidth * DPR), H = (c.height = c.clientHeight * DPR), g = c.getContext('2d'), k = Math.min(H / (ph.len * ph.chain * 1.15 + 20), W / (ph.len * ph.chain * 1.6 + 40)), X = (x) => W / 2 + x * k, Y = (y) => 10 * DPR + y * k;
+    g.fillStyle = '#f3c5c5'; g.strokeStyle = '#c81f42'; g.lineWidth = 2 * DPR; for (const w of ph.walls || []) { g.beginPath(); g.arc(X(s.p[0][0] + w.x), Y(w.y), w.r * k, 0, 7); g.fill(); g.stroke(); }
+    g.strokeStyle = '#221d33'; g.lineWidth = 3 * DPR; g.beginPath(); s.p.forEach(([x, y], i) => (i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y)))); g.stroke(); s.p.forEach(([x, y], i) => { g.beginPath(); g.arc(X(x), Y(y), 5 * DPR, 0, 7); g.fillStyle = i ? '#221d33' : '#ffd23f'; g.fill(); g.stroke(); });
+  }
+}
 function physPanel() {
   const ins = [['x', 'Movimento'], ['angle', 'Inclinação']];
   return [el('h3', {}, 'Física', select([['', '+ Grupo…'], ...Object.entries(PHYS_PRESETS).map(([k, p]) => [k, p.name])], '', (k) => { if (!k) return; snap(); addPhysics(M, k); rebuild(); rt.phys.reset(); right(); changed(); })),
     el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Para dar física a um objeto (laço, capa, brinco...), crie um parâmetro para ele em Modelar → Parâmetros → Novo. Cada objeto pode ter a física dele.'),
     el('p', { className: 'soft', css: 'font-size:12.5px' }, 'Passe a caneta sobre a tela (ou arraste) para mexer a cabeça e ver o balanço. A saída de cada grupo é um parâmetro: ele precisa ter chaves nas peças (o rig automático já faz isso no cabelo).'),
-    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { pressed: M.auto.physics !== false, onclick: () => { M.auto.physics = M.auto.physics === false; right(); changed(); } }, 'Física ligada'), el('button', { onclick: () => rt.phys.reset() }, 'Recomeçar')),
+    el('div', { className: 'row', css: 'margin-top:6px' }, el('button', { pressed: M.auto.physics !== false, onclick: () => { M.auto.physics = M.auto.physics === false; right(); changed(); } }, 'Física ligada'), el('button', { onclick: () => rt.phys.reset() }, 'Recomeçar'), el('button', { pressed: rt.phys.paused, onclick: () => { rt.phys.paused = !rt.phys.paused; right(); } }, rt.phys.paused ? 'Pausada' : 'Pausar')),
     ...M.physics.map((ph) => el('div', { className: 'box' },
       el('div', { className: 'row' }, el('input', { type: 'text', value: ph.name, css: 'flex:1', onchange: (e) => { ph.name = e.target.value; changed(); } }), el('button', { pressed: ph.on !== false, onclick: () => { ph.on = ph.on === false; right(); changed(); } }, ph.on !== false ? 'Ligado' : 'Desligado')),
       slider('Elos da corrente', ph.chain, 1, 6, 1, (v) => { ph.chain = v; }), slider('Comprimento', ph.len, 10, 200, 1, (v) => { ph.len = v; }),
       slider('Mobilidade', ph.mobility, 0.5, 0.995, 0.005, (v) => { ph.mobility = v; }, (v) => num(v, 3)), slider('Atraso', ph.delay, 0, 1, 0.01, (v) => { ph.delay = v; }),
       slider('Aceleração', ph.accel, 0, 3, 0.05, (v) => { ph.accel = v; }), slider('Gravidade', ph.gravity ?? 1, 0, 2, 0.05, (v) => { ph.gravity = v; }), slider('Vento', ph.wind || 0, -1, 1, 0.05, (v) => { ph.wind = v; }),
+      slider('Rigidez', ph.stiff || 0, 0, 1, 0.01, (v) => { ph.stiff = v; }), slider('Massa', ph.mass ?? 1, 0.1, 5, 0.1, (v) => { ph.mass = v; }), slider('Ângulo máximo', ph.limit || 180, 5, 180, 1, (v) => { ph.limit = v >= 180 ? 0 : v; }, (v) => (v >= 180 ? 'livre' : v + '°')),
+      el('h3', {}, 'Barreiras', el('button', { label: 'Nova barreira', onclick: () => { snap(); (ph.walls ||= []).push({ x: ph.len * 0.5, y: ph.len, r: ph.len * 0.35 }); right(); changed(); } }, '+')), el('canvas', { className: 'pend', data: { ph: ph.id } }), el('p', { className: 'soft', css: 'font-size:12px' }, 'A bolinha amarela é a raiz. A corrente não atravessa as barreiras: use para o cabelo não entrar no rosto ou no ombro.'),
+      ...(ph.walls || []).map((w, k) => el('div', {}, slider('Lado', w.x, -200, 200, 1, (v) => { w.x = v; }), slider('Altura', w.y, -50, 400, 1, (v) => { w.y = v; }), slider('Tamanho', w.r, 5, 200, 1, (v) => { w.r = v; }), el('button', { onclick: () => { snap(); ph.walls.splice(k, 1); right(); changed(); } }, 'Tirar barreira'))),
+      el('div', { className: 'row', css: 'margin-top:8px' }, el('button', { onclick: () => { physClip = JSON.parse(JSON.stringify(ph)); right(); toast('Física copiada. Abra outro grupo e toque em Colar.'); } }, 'Copiar física'), physClip && physClip.id !== ph.id && el('button', { onclick: () => { snap(); const { id, name, outputs, inputs, on, ...c } = JSON.parse(JSON.stringify(physClip)); for (const k of ['stiff', 'mass', 'limit', 'walls']) delete ph[k]; Object.assign(ph, c); rt.phys.reset(); right(); changed(); } }, 'Colar física de ' + physClip.name)),
       el('h3', {}, 'Entradas', el('button', { onclick: () => { ph.inputs.push({ param: 'ParamAngleX', w: 0.5, kind: 'x' }); right(); changed(); } }, '+')),
       ...ph.inputs.map((i, k) => el('div', { className: 'setrow' }, select(paramOpts(), i.param, (v) => { i.param = v; changed(); }), el('input', { type: 'number', step: 0.1, value: i.w, label: 'Peso', onchange: (e) => { i.w = +e.target.value; changed(); } }), select(ins, i.kind, (v) => { i.kind = v; changed(); }), el('button', { onclick: () => { ph.inputs.splice(k, 1); right(); changed(); } }, '×'))),
       el('h3', {}, 'Saídas', el('button', { onclick: () => { ph.outputs.push({ param: M.params[0].id, w: 1, seg: ph.chain, scale: 1 }); right(); changed(); } }, '+')),
@@ -837,10 +858,17 @@ $('#f-audio').onchange = async (e) => {
   loadAudio(f);
 };
 function meters() {
+
   const m = $('#voice-meter'); if (m) m.style.transform = `scaleX(${activeVoice()?.level || 0})`;
   const v = $('#vowel'); if (v) v.textContent = activeVoice()?.level > 0.08 ? 'Vogal: ' + activeVoice().vowel : 'Vogal: –';
   const w = $('#wave'); if (w && file) { const g = w.getContext('2d'), W = (w.width = w.clientWidth * DPR), H = (w.height = w.clientHeight * DPR), p = file.peaks; g.fillStyle = '#c81f42'; p.forEach((x, i) => { const h = Math.max(1, x * H * 0.9); g.fillRect((i / p.length) * W, (H - h) / 2, Math.max(1, W / p.length - 0.5), h); }); const t = file.el.duration ? file.el.currentTime / file.el.duration : 0; g.fillStyle = '#221d33'; g.fillRect(t * W - 1, 0, 2, H); }
   const s = $('#cam-st'); if (s) { const st = cam.getStatus(); s.textContent = st === 'on' ? (cam.pose.present ? 'Rosto encontrado' : 'Procurando o rosto…') : st === 'loading' ? 'Ligando…' : st === 'denied' ? 'Câmera bloqueada: permita no cadeado ao lado do endereço.' : st === 'error' ? 'A câmera falhou.' : 'Desligada'; }
+}
+async function teach(s) {
+  if (!mic) return toast('Ligue o microfone primeiro.'); const L = M.lipsync, got = [], end = performance.now() + 2000; toast(`Fale "${s}" sem parar…`, 2000);
+  while (performance.now() < end && mic) { await new Promise((r) => setTimeout(r, 60)); if (mic?.reader.level > 0.12 && mic.reader.f) got.push(mic.reader.f); }
+  if (got.length < 8) return toast('Não ouvi bem. Fale mais alto e mais perto do microfone.', 4500); const mid = (i) => got.map((f) => f[i]).sort((a, b) => a - b)[got.length >> 1];
+  snap(); L.cal = { ...L.cal, [s]: [Math.round(mid(0)), Math.round(mid(1))] }; right(); changed(); const left = 'AIUEO'.split('').filter((v) => !L.cal[v]); toast(left.length ? `Aprendi o ${s}. Faltam: ${left.join(', ')}.` : 'Aprendi as cinco vogais da sua voz.');
 }
 function testPanel() {
   const L = M.lipsync, T = M.tracking, on = cam.getStatus() === 'on' || cam.getStatus() === 'loading';
@@ -855,7 +883,8 @@ function testPanel() {
     el('div', { className: 'row', css: 'margin-top:6px' }, ...[['volume', 'Pelo volume'], ['vowel', 'Por vogais (A I U E O)']].map(([k, t]) => el('button', { pressed: L.mode === k, onclick: () => { L.mode = k; right(); changed(); } }, t))),
     slider('Sensibilidade', L.gain ?? 1, 0.2, 3, 0.05, (v) => { L.gain = v; }), slider('Ignorar ruído abaixo de', L.gate ?? 0.02, 0, 0.1, 0.005, (v) => { L.gate = v; }, (v) => num(v, 3)),
     slider('Suavidade da boca', L.smooth ?? 0.5, 0, 1, 0.05, (v) => { L.smooth = v; }), slider('Atrasar a boca (ms)', L.delay || 0, 0, 400, 10, (v) => { L.delay = v; }, (v) => v + ' ms'),
-    el('details', { css: 'margin-top:8px' }, el('summary', { css: 'font-weight:800;font-size:13px' }, 'Forma da boca em cada vogal'), ...'AIUEO'.split('').map((s) => { const vs = (L.vis ||= {}); vs[s] ??= { open: 0.5, form: 0 }; return el('div', { className: 'setrow', css: 'grid-template-columns:30px 1fr 1fr' }, el('b', {}, s), el('input', { type: 'number', step: 0.05, value: vs[s].open, label: 'Abertura', onchange: (e) => { vs[s].open = +e.target.value; changed(); } }), el('input', { type: 'number', step: 0.05, value: vs[s].form, label: 'Forma', onchange: (e) => { vs[s].form = +e.target.value; changed(); } })); }),
+    el('details', { css: 'margin-top:8px' }, el('summary', { css: 'font-weight:800;font-size:13px' }, 'Forma da boca em cada vogal'), ...'AIUEO'.split('').map((s) => { const vs = L.vis; return el('div', { className: 'setrow', css: 'grid-template-columns:46px 1fr 1fr auto' }, el('button', { label: 'Ver a boca em ' + s, onclick: () => { rt.demo = { s, until: performance.now() + 1200 }; } }, s + ' ▸'), el('input', { type: 'number', step: 0.05, value: vs[s].open, label: 'Abertura', onchange: (e) => { vs[s].open = +e.target.value; changed(); } }), el('input', { type: 'number', step: 0.05, value: vs[s].form, label: 'Forma', onchange: (e) => { vs[s].form = +e.target.value; changed(); } }), el('button', { pressed: !!L.cal?.[s], label: 'Ensinar a minha vogal ' + s, onclick: () => teach(s) }, L.cal?.[s] ? 'Ensinada' : 'Ensinar')); }),
+      L.cal && el('button', { css: 'margin-top:6px', onclick: () => { snap(); delete L.cal; right(); changed(); } }, 'Esquecer minhas vogais'), el('p', { className: 'soft', css: 'font-size:12px' }, 'Toque na letra para ver a boca. Ensinar: ligue o microfone, segure a vogal na voz por dois segundos. Depois das cinco, a leitura usa só a sua voz.'),
       el('p', { className: 'soft', css: 'font-size:12px' }, 'Abertura 0 a 1; forma -1 (triste, fechada) a 1 (sorriso, larga). A vogal é estimada pelo som: serve para a boca, não é reconhecimento de fala.')),
     ...motionsBlock(),
     el('h3', {}, 'Movimento automático'), el('div', { className: 'row' }, ...[['blink', 'Piscar'], ['breath', 'Respirar'], ['physics', 'Física']].map(([k, t]) => el('button', { pressed: M.auto[k] !== false, onclick: () => { M.auto[k] = M.auto[k] === false; right(); changed(); } }, t))),
@@ -924,7 +953,9 @@ async function exportMenu() {
     el('button', { onclick: () => c('cubism') }, 'Pacote VTube Studio / Cubism (.zip)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Física, nomes, expressões, movimentos, PSD com camadas e imagens. O .moc3 é feito no Cubism Editor (veja o LEIA-ME).')),
     el('button', { onclick: () => c('parts') }, 'Peças separadas (.zip de PNGs)', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, sel.length ? 'Só as peças escolhidas' : 'Todas as peças, cada uma com o nome da camada')),
     el('button', { onclick: () => c('png') }, 'Imagem PNG sem fundo', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'A pose de agora, no tamanho original')),
+    el('button', { onclick: () => c('ver') }, 'Versões', el('small', { className: 'soft', css: 'display:block;font-weight:500' }, 'Guardar como está agora ou voltar a uma versão anterior')),
     el('button', { onclick: () => c('cancel') }, 'Fechar')), el('p', { className: 'soft', css: 'font-size:12.5px;margin-top:10px' }, 'O formato .moc3 do Live2D é fechado e não pode ser gerado por outros programas. As expressões saem em .exp3.json (no painel de cada uma), com os mesmos IDs de parâmetro.')]);
+  if (k === 'ver') { const id = M.id; return versionsMenu('avatars', id, { before: saveNow, after: () => { location.href = 'rig.html?id=' + id; } }); }
   if (k === 'zip') { await saveNow(); const b = busy('Montando o arquivo…'); try { const blob = await S.exportZip(M); b.done(); await deliver(blob, slug(M.name) + '.rig.zip'); } catch (e) { b.done(); toast(e.message, 6000); } }
   if (k === 'cubism') {
     await saveNow(); const b = busy('Montando o pacote…');

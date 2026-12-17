@@ -28,7 +28,7 @@ export async function loadTextures(m) {
   await Promise.all(m.textures.map(async (t) => { const r = await db.get('media', texKey(m.id, t.id)); if (r) out.set(t.id, await decode(r.blob)); }));
   return out;
 }
-export async function deleteModel(m) { for (const t of m.textures) await db.del('media', texKey(m.id, t.id)); await db.del('avatars', m.id); await History.drop(m.id); }
+export async function deleteModel(m) { for (const t of m.textures) await db.del('media', texKey(m.id, t.id)); await db.del('avatars', m.id); await History.drop(m.id); await db.delRange('hist', 'ver/' + m.id + '/'); }
 export async function duplicateModel(m) {
   const c = structuredClone(m); c.id = Date.now().toString(36) + rid().slice(0, 4); c.name = m.name + ' (cópia)'; c.created = c.updated = Date.now();
   const media = []; for (const t of m.textures) { const r = await db.get('media', texKey(m.id, t.id)); if (r) media.push({ id: texKey(c.id, t.id), blob: r.blob, name: r.name }); }

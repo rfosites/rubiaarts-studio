@@ -1,5 +1,6 @@
 // Motor de desenho: camadas, quadros, pincéis com pressão, desfazer e salvamento.
 import { db } from './db.js';
+import { region } from './cores.js';
 
 export const mk = (w, h) => { const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h)); return c; };
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -60,7 +61,7 @@ export class Doc {
     this.mem = new Map(); // chave -> { c: canvas, v: versão, saved: versão salva, t: último uso }
     this.comp = mk(this.w, this.h); this.buf = mk(this.w, this.h); this.strokeC = mk(this.w, this.h); this.tmp = mk(this.w, this.h);
     this.g = Object.fromEntries(['comp', 'buf', 'strokeC', 'tmp'].map((k) => [k, this[k].getContext('2d')]));
-    this.undoL = []; this.redoL = []; this.sess = id(); this.n = 0; this.savedH = new Set(); this.base = this.metaOf(); this.rev = new Map(); this.solo = null; this.live = null; this.float = null; this.clock = 0;
+    this.undoL = []; this.redoL = []; this.sess = id(); this.n = 0; this.savedH = new Set(); this.base = this.metaOf(); this.rev = new Map(); this.solo = null; this.sel = null; this.adj = false; this.group = null; this.live = null; this.float = null; this.clock = 0;
     this.maxCells = clamp(Math.floor(420e6 / (this.w * this.h * 4)), 14, 90);
     this.onChange = () => {};
   }
@@ -98,7 +99,7 @@ export class Doc {
   paint(g, f, r, { live = false, moving = false, out = false, only = null } = {}) {
     let base = null, t = this.g.tmp;
     this.work.layers.forEach((L, i) => {
-      const cur = live && f === this.frame && i === this.layer && (this.live || this.float);
+      const cur = live && f === this.frame && i === this.layer && (this.live || this.float || this.adj);
       const src = cur ? this.buf : this.peek(this.key(f, i));
       const on = L.visible && !(out && L.ref);
       if (!L.clip || !i) base = on ? src : null;
@@ -147,8 +148,9 @@ export class Doc {
   compose() { const l = this.live?.todo.filter(Boolean) || []; if (l.length) this.live.todo = []; for (const c of l) { this.redoBuf(c); this.refresh(c); } return l; }
   redoBuf(r) { const g = this.g.buf; g.clearRect(r.x, r.y, r.w, r.h); blit(g, this.peek(this.live.key), r); this.merge(g, r); }
   merge(g, r) {
-    const s = this.live; g.globalAlpha = s.opacity; g.globalCompositeOperation = s.erase ? 'destination-out' : this.L.lock ? 'source-atop' : 'source-over';
-    blit(g, this.strokeC, r); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
+    const s = this.live; let ink = this.strokeC; if (this.sel) { const t = this.g.tmp; t.save(); t.beginPath(); t.rect(r.x, r.y, r.w, r.h); t.clip(); t.globalCompositeOperation = 'copy'; blit(t, ink, r); t.globalCompositeOperation = 'destination-in'; blit(t, this.sel.c, r); t.restore(); ink = this.tmp; }
+    g.globalAlpha = s.opacity; g.globalCompositeOperation = s.erase ? 'destination-out' : this.L.lock ? 'source-atop' : 'source-over';
+    blit(g, ink, r); g.globalAlpha = 1; g.globalCompositeOperation = 'source-over';
   }
   sides(fn) { const g = this.g.strokeC; fn(g); if (this.live.mirror) { g.save(); g.translate(this.w, 0); g.scale(-1, 1); fn(g); g.restore(); } }
   ink(p) {
@@ -208,7 +210,7 @@ export class Doc {
     const g = src.getContext('2d', { willReadFrequently: true }), im = g.getImageData(x0, y0, w, h), s = im.data, out = new Uint8ClampedArray(s), dx = b.x - a.x, dy = b.y - a.y, cx = b.x - x0, cy = b.y - y0;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const ox = x - cx, oy = y - cy, d = Math.hypot(ox, oy) / R; if (d >= 1) continue;
-      const f = (1 - d * d) ** 2 * force; let sx, sy;
+      const f = (1 - d * d) ** 2 * force * (this.sel ? this.sel.m[(y + y0) * this.w + x + x0] / 255 : 1); if (!f) continue; let sx, sy;
       if (mode === 'inchar') { sx = cx + ox * (1 - f * 0.5); sy = cy + oy * (1 - f * 0.5); } else if (mode === 'encolher') { sx = cx + ox * (1 + f * 0.5); sy = cy + oy * (1 + f * 0.5); } else { sx = x - dx * f; sy = y - dy * f; }
       sx = clamp(sx, 0, w - 1.001); sy = clamp(sy, 0, h - 1.001);
       const ix = Math.floor(sx), iy = Math.floor(sy), fx = sx - ix, fy = sy - iy, i00 = (iy * w + ix) * 4, i10 = i00 + 4, i01 = i00 + w * 4, i11 = i01 + 4, o = (y * w + x) * 4;
@@ -226,14 +228,14 @@ export class Doc {
     const c = mk(r.w, r.h), src = this.peek(key); if (src) c.getContext('2d').drawImage(src, -r.x, -r.y);
     this.entry({ key, r: { x: r.x, y: r.y, w: r.w, h: r.h }, c, n: r.w * r.h });
   }
-  entry(e) { e.id = this.sess + ++this.n; this.undoL.push(e); this.redoL = []; this.trim(); }
+  entry(e) { e.id = this.sess + ++this.n; if (this.group) e.g = this.group; this.undoL.push(e); this.redoL = []; this.trim(); }
   // Cada etapa é um pedaço de imagem (key, r, c/blob) ou o estado das camadas, quadros, câmera e áudio (meta).
   get steps() { return [...this.undoL, ...this.redoL]; }
   trim() {
     const U = this.undoL, raw = (e) => (e.c ? e.n || 0 : 0), size = (e) => e.blob?.size || e.meta?.length || 0;
     let px = U.reduce((a, e) => a + raw(e), 0), kb = U.reduce((a, e) => a + size(e), 0);
     for (const e of U) { if (px <= 75e6) break; if (e.c && e.blob) { px -= raw(e); e.c = null; } } // já está guardada: sai da memória e volta quando precisar
-    while (U.length > 300 || ((px > 75e6 || kb > 150e6) && U.length > 5)) { const e = U.shift(); px -= raw(e); kb -= size(e); }
+    while ((U.length > 300 && !(this.group || U[0].g && U[0].g === U.at(-1).g)) || ((px > 75e6 || kb > 150e6) && U.length > 5)) { const e = U.shift(); px -= raw(e); kb -= size(e); }
   }
   metaOf() { const o = {}; for (const k of META) if (this.work[k] !== undefined) o[k] = this.work[k]; return JSON.stringify(o); }
   setMeta(s) {
@@ -242,44 +244,37 @@ export class Doc {
   }
   // Transforma em etapa do Desfazer o que mudou nas camadas, quadros, câmera ou áudio desde a última vez.
   commit() { const now = this.metaOf(); if (now === this.base) return false; const before = this.base; this.base = now; this.entry({ meta: before }); return true; }
-  step(back) { return (this.stepping = (this.stepping || Promise.resolve()).then(() => this.doStep(back))); }
+  step(back) {
+    return (this.stepping = (this.stepping || Promise.resolve()).then(async () => { const e = await this.doStep(back), L = back ? this.undoL : this.redoL; let n = 0; while (e?.g && L.at(-1)?.g === e.g) { await this.doStep(back); if (++n % 12 === 0) { await this.park(); await this.flush(false); this.evict(); } } return e; }));
+  }
   async doStep(back) {
     const from = back ? this.undoL : this.redoL, to = back ? this.redoL : this.undoL, e = from.at(-1); if (!e) return false;
-    if (e.meta != null) { from.pop(); to.push({ id: this.sess + ++this.n, meta: this.metaOf() }); this.setMeta(e.meta); return e; }
+    if (e.meta != null) { from.pop(); to.push({ id: this.sess + ++this.n, meta: this.metaOf(), g: e.g }); this.setMeta(e.meta); return e; }
     await this.load(e.key); const old = e.c || await createImageBitmap(e.blob); if (from.at(-1) !== e) return false; // daqui em diante sem esperas: o salvamento nunca vê a troca pela metade
     from.pop(); const c = this.own(e.key), cur = mk(e.r.w, e.r.h), g = c.getContext('2d'); cur.getContext('2d').drawImage(c, -e.r.x, -e.r.y);
-    g.clearRect(e.r.x, e.r.y, e.r.w, e.r.h); g.drawImage(old, e.r.x, e.r.y); to.push({ id: this.sess + ++this.n, key: e.key, r: e.r, n: e.n, c: cur }); this.touch(e.key); return e;
+    g.clearRect(e.r.x, e.r.y, e.r.w, e.r.h); g.drawImage(old, e.r.x, e.r.y); to.push({ id: this.sess + ++this.n, key: e.key, r: e.r, n: e.n, c: cur, g: e.g }); this.touch(e.key); return e;
   }
+  async park() { for (const e of this.steps) if (e.c) { e.blob ||= await png(e.c); e.c = null; } } // tira as etapas da memória
   undo() { return this.step(true); }
   redo() { return this.step(false); }
   // Traz as etapas guardadas na última vez.
   async loadHistory() {
     let rows; try { rows = await db.range('hist', this.work.id + '/'); } catch (e) { console.warn(e); return; }
     const by = new Map(rows.map((r) => [r.id.slice(this.work.id.length + 1), r])), head = by.get('head'); by.delete('head'); this.savedH = new Set(by.keys()); if (!head) return;
-    const near = (l) => { const o = []; for (let i = l.length - 1; i >= 0; i--) { const r = by.get(l[i]); if (!r || (r.meta == null && !r.blob)) break; o.unshift({ id: l[i], meta: r.meta, key: r.key, r: r.r, blob: r.blob, saved: true }); } return o; };
+    const near = (l) => { const o = []; for (let i = l.length - 1; i >= 0; i--) { const r = by.get(l[i]); if (!r || (r.meta == null && !r.blob)) break; o.unshift({ id: l[i], meta: r.meta, key: r.key, r: r.r, g: r.g, n: r.r ? r.r.w * r.r.h : 0, blob: r.blob, saved: true }); } return o; };
     this.undoL = near(head.undo); this.redoL = near(head.redo); if (head.base !== this.base) { this.undoL.push({ id: this.sess + ++this.n, meta: head.base }); this.redoL = []; } // o trabalho mudou por fora deste editor
   }
 
   // ---------- balde: lê o que está visível e pinta na camada atual ----------
   fill(px, py, color, tol = 40, grow = 2) {
     const W = this.w, H = this.h, x0 = Math.floor(px), y0 = Math.floor(py); if (x0 < 0 || y0 < 0 || x0 >= W || y0 >= H) return;
-    const b = this.read(0, 0, W, H), o = (y0 * W + x0) * 4, R = b[o], G = b[o + 1], B = b[o + 2], A = b[o + 3], seen = new Uint8Array(W * H), st = [y0 * W + x0];
-    const same = (i) => { const k = i * 4, a = b[k + 3]; if (Math.abs(a - A) > tol * 2.4) return false; return A < 12 || Math.abs(b[k] - R) + Math.abs(b[k + 1] - G) + Math.abs(b[k + 2] - B) <= tol * 2.2; };
-    while (st.length) {
-      let i = st.pop(); if (seen[i]) continue; const row = i - i % W; while (i > row && !seen[i - 1] && same(i - 1)) i--;
-      let up = false, dn = false;
-      for (const e = row + W; i < e && !seen[i] && same(i); i++) {
-        seen[i] = 1;
-        if (i >= W) { const k = !seen[i - W] && same(i - W); if (k && !up) st.push(i - W); up = k; }
-        if (i < W * (H - 1)) { const k = !seen[i + W] && same(i + W); if (k && !dn) st.push(i + W); dn = k; }
-      }
-    }
+    const seen = region(this.read(0, 0, W, H), W, H, x0, y0, tol);
     const m = mk(W, H), mg = m.getContext('2d'), im = mg.createImageData(W, H), d = new Uint32Array(im.data.buffer), v = (255 << 24 | parseInt(color.slice(5, 7), 16) << 16 | parseInt(color.slice(3, 5), 16) << 8 | parseInt(color.slice(1, 3), 16)) >>> 0;
     for (let i = 0; i < seen.length; i++) if (seen[i]) d[i] = v;
     mg.putImageData(im, 0, 0);
-    const key = this.key(), g = this.own(key).getContext('2d'); this.push(key); g.globalCompositeOperation = this.L.lock ? 'source-atop' : 'source-over';
-    for (let a = 0; a < (grow ? 8 : 0); a++) g.drawImage(m, Math.round(Math.cos(a * Math.PI / 4) * grow), Math.round(Math.sin(a * Math.PI / 4) * grow)); // entra por baixo do traço
-    g.drawImage(m, 0, 0); g.globalCompositeOperation = 'source-over'; this.refresh(); this.touch(key);
+    const n = mk(W, H), ng = n.getContext('2d'); for (let a = 0; a < (grow ? 8 : 0); a++) ng.drawImage(m, Math.round(Math.cos(a * Math.PI / 4) * grow), Math.round(Math.sin(a * Math.PI / 4) * grow)); // entra por baixo do traço
+    ng.drawImage(m, 0, 0); if (this.sel) { ng.globalCompositeOperation = 'destination-in'; ng.drawImage(this.sel.c, 0, 0); }
+    const key = this.key(), g = this.own(key).getContext('2d'); this.push(key); g.globalCompositeOperation = this.L.lock ? 'source-atop' : 'source-over'; g.drawImage(n, 0, 0); g.globalCompositeOperation = 'source-over'; this.refresh(); this.touch(key);
   }
   // Lê uma cópia: ler direto da composição faz o navegador tirá-la da placa de vídeo, e o traço fica lento.
   read(x, y, w, h) { const c = mk(w, h), g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(this.comp, -x, -y); return g.getImageData(0, 0, w, h).data; }
@@ -289,11 +284,18 @@ export class Doc {
     return '#' + [0, 1, 2].map((i) => Math.round(d[i] * a + p[i] * (1 - a)).toString(16).padStart(2, '0')).join('');
   }
 
+  // ---------- seleção: limita pincel, balde, caneta mágica, mover e ajustes ----------
+  setSel(m) { // m: um byte por pixel, ou null. c: a máscara; o: véu que mostra o que ficou de fora
+    if (!m) { this.sel = null; return; } const c = mk(this.w, this.h), o = mk(this.w, this.h), W = this.w, a = new ImageData(W, this.h), b = new ImageData(W, this.h), A = new Uint32Array(a.data.buffer), B = new Uint32Array(b.data.buffer);
+    for (let i = 0; i < m.length; i++) { const v = m[i]; A[i] = v << 24; const x = i % W, edge = v > 127 && (x === 0 || x === W - 1 || m[i - 1] <= 127 || m[i + 1] <= 127 || !(m[i - W] > 127) || !(m[i + W] > 127)); B[i] = edge ? 0xffd07f2f : ((255 - v) * 0.3) << 24 | 0x331d22; }
+    c.getContext('2d').putImageData(a, 0, 0); o.getContext('2d').putImageData(b, 0, 0); this.sel = { m, c, o };
+  }
+
   // ---------- transformar: levanta a camada (ou o laço) e solta no lugar novo ----------
   lift(poly) {
     const key = this.key(), src = this.peek(key); if (!src) return false;
     const cut = mk(this.w, this.h), cg = cut.getContext('2d'); cg.drawImage(src, 0, 0);
-    if (poly) { const path = new Path2D(); poly.forEach((p, i) => (i ? path.lineTo(p.x, p.y) : path.moveTo(p.x, p.y))); path.closePath(); cg.globalCompositeOperation = 'destination-in'; cg.fill(path); this.rest = mk(this.w, this.h); const g = this.rest.getContext('2d'); g.drawImage(src, 0, 0); g.globalCompositeOperation = 'destination-out'; g.fill(path); } else this.rest = null;
+    if (poly) { const path = new Path2D(); poly.forEach((p, i) => (i ? path.lineTo(p.x, p.y) : path.moveTo(p.x, p.y))); path.closePath(); cg.globalCompositeOperation = 'destination-in'; cg.fill(path); this.rest = mk(this.w, this.h); const g = this.rest.getContext('2d'); g.drawImage(src, 0, 0); g.globalCompositeOperation = 'destination-out'; g.fill(path); } else if (this.sel) { cg.globalCompositeOperation = 'destination-in'; cg.drawImage(this.sel.c, 0, 0); this.rest = mk(this.w, this.h); const g = this.rest.getContext('2d'); g.drawImage(src, 0, 0); g.globalCompositeOperation = 'destination-out'; g.drawImage(this.sel.c, 0, 0); } else this.rest = null;
     const r = bounds(cut); if (!r) return false;
     const img = mk(r.w, r.h); img.getContext('2d').drawImage(cut, -r.x, -r.y); this.setFloat(img, r.x + r.w / 2, r.y + r.h / 2, key); return true;
   }
@@ -327,7 +329,7 @@ export class Doc {
     for (const c of cells) W.cells[c.k] = 1; W.updated = Date.now(); const work = JSON.parse(JSON.stringify(W)), ids = new Set(this.steps.map((e) => e.id)), head = { id: pre + 'head', undo: this.undoL.map((e) => e.id), redo: this.redoL.map((e) => e.id), base: this.metaOf() };
     if (head.base !== this.base) { head.base = this.base; Object.assign(work, JSON.parse(this.base)); } // mudança ainda no meio do gesto: entra no próximo salvamento
     await Promise.all([...cells, ...news].map(async (x) => { x.blob = await x.p; }));
-    const hist = news.map(({ e, blob }) => (e.meta != null ? { id: pre + e.id, meta: e.meta } : { id: pre + e.id, key: e.key, r: e.r, blob }));
+    const hist = news.map(({ e, blob }) => (e.meta != null ? { id: pre + e.id, meta: e.meta, g: e.g } : { id: pre + e.id, key: e.key, r: e.r, g: e.g, blob }));
     await db.putAll({ cells: cells.map((c) => ({ id: pre + c.k, work: W.id, blob: c.blob })), works: [work], hist: [...hist, head] }, { hist: [...this.savedH].filter((i) => !ids.has(i)).map((i) => pre + i) });
     for (const c of cells) { c.m.saved = c.v; c.m.enc = null; } for (const { e, blob } of news) { e.saved = true; if (blob) e.blob = blob; } this.savedH = ids; this.trim();
     await this.calm(); if (thumb) { const c = await this.render(0, { w: Math.min(360, 360 * this.w / this.h), out: true }); W.thumb = c.toDataURL('image/jpeg', 0.82); const now = await db.get('works', W.id); if (now) await db.put('works', { ...now, thumb: W.thumb }); }
@@ -360,7 +362,7 @@ export async function resizeWork(work, w, h, scale, onStep) {
   await db.delRange('hist', work.id + '/'); // as etapas guardadas são do tamanho antigo
   await db.putAll({ cells: out, works: [{ ...work, w, h, updated: Date.now() }] }); // tudo de uma vez: ou muda inteiro, ou nada muda
 }
-export async function deleteWork(w) { for (const k of Object.keys(w.cells)) await db.del('cells', w.id + '/' + k); for (const m of w.media || []) await db.del('media', m); await db.delRange('hist', w.id + '/'); await db.del('works', w.id); }
+export async function deleteWork(w) { await db.delRange('hist', 'ver/' + w.id + '/'); for (const k of Object.keys(w.cells)) await db.del('cells', w.id + '/' + k); for (const m of w.media || []) await db.del('media', m); await db.delRange('hist', w.id + '/'); await db.del('works', w.id); }
 
 function box(xs, ys, m) { const x = Math.min(...xs) - m, y = Math.min(...ys) - m; return { x, y, w: Math.max(...xs) + m - x, h: Math.max(...ys) + m - y }; }
 function union(a, b) { const x = Math.min(a.x, b.x), y = Math.min(a.y, b.y); return { x, y, w: Math.max(a.x + a.w, b.x + b.w) - x, h: Math.max(a.y + a.h, b.y + b.h) - y }; }

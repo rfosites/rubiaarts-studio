@@ -1,4 +1,7 @@
 // Microfone: volume da voz (para mexer a boca) e trilha de áudio para gravar o vídeo.
+import { VoiceReader } from './rig/voz.js';
+let reader = null;
+export const voiceReader = () => (analyser ? (ctx.state === 'suspended' && ctx.resume(), (reader ??= new VoiceReader(analyser))) : null);
 let ctx = null, analyser = null, data = null, stream = null;
 let level = 0;
 
@@ -26,7 +29,7 @@ export function stopMic() {
   stream?.getTracks().forEach((t) => t.stop());
   stream = null;
   ctx?.close();
-  ctx = analyser = null;
+  ctx = analyser = reader = null;
   level = 0;
 }
 

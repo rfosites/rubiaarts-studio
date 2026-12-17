@@ -77,3 +77,14 @@ Testes no editor: Chrome sem tela (puppeteer), com mouse e eventos de toque simu
 - [x] Bordas cortadas (queixo, laterais): a malha automática deixava pixels de fora; agora a cobertura é garantida (tests/malha.test.mjs). Personagens antigas: botão "Recuperar bordas cortadas"
 - [x] Desfazer/Refazer do rig continua depois de fechar e reabrir
 - [ ] Não testado em tablet com caneta nem com personagem real importada de PSD
+
+## Prompt mestre: Parte 9 (animação) e parte da 6 e da 11
+- [x] Desfazer/Refazer do desenho e da animação gravado junto com o trabalho (tests/quadros.test.mjs + navegador)
+- [x] Seleção múltipla de quadros, copiar/recortar/colar, repetir, arrastar, marcas, exposição própria por camada
+- [x] Papel vegetal configurável, trajetória, câmera com marcas, áudio com corte, pastas, referência, etiquetas
+- [x] Exportar MP4, WebM, GIF e PNG com trecho, tamanho, fps e qualidade; pincéis próprios, atalhos e layouts
+- [x] Lip sync: as formas por vogal agora valem no Estúdio (antes só o volume chegava); calibrar com a própria voz
+- [x] Física: rigidez, massa, ângulo máximo, barreiras, encadeamento, copiar/colar, pausar
+- [x] Seleção e ajuste de cores no desenho; "Procurar problemas" no rig; cópia de segurança e versões
+- [ ] Falta: máscara de camada, biblioteca de componentes, mapa visual de conexões, painéis de arrastar, inclinação da S Pen, importar SVG/GIF/MP4
+- [ ] .moc3 não é possível (formato fechado). Nada testado em tablet, S Pen, câmera ou microfone reais

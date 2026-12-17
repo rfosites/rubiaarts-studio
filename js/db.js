@@ -43,6 +43,7 @@ export const db = {
     for (const [s, l] of Object.entries(map)) for (const v of l) t.objectStore(s).put(v);
     await new Promise((ok, no) => { t.oncomplete = ok; t.onerror = t.onabort = () => no(t.error); });
   },
+  keys: (store) => tx(store, 'readonly', (s) => s.getAllKeys()),
   range: (store, prefix) => tx(store, 'readonly', (s) => s.getAll(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
   delRange: (store, prefix) => tx(store, 'readwrite', (s) => s.delete(IDBKeyRange.bound(prefix, prefix + '\uffff'))),
   batch: (store, puts, dels) => tx(store, 'readwrite', (s) => { for (const v of puts) s.put(v); for (const id of dels) s.delete(id); }),

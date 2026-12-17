@@ -91,6 +91,7 @@ O QUE ESTE PACOTE TEM (formatos abertos, gerados de verdade):
 - icon.png               ícone para o VTube Studio
 
 O QUE NÃO DÁ PARA CONVERTER (limitação real, não erro):
+- Na física: rigidez, massa, ângulo máximo e barreiras só existem no Kemono Studio; o .physics3.json leva o resto.
 - O arquivo .moc3 (malhas, deformadores e keyforms) é um formato binário fechado da Live2D Inc.
   Só o Cubism Editor gera .moc3. Renomear outro arquivo para .moc3 NÃO funciona e o VTube Studio recusa.
 - Malhas, grades de curva, rotações e chaves de forma do Kemono Studio não entram no .moc3:

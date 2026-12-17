@@ -32,11 +32,13 @@ h2.t { font-size: 24px; margin-bottom: 14px; }
     <section class="card"><h2>Esta semana</h2><div class="dias" id="dias"></div><p id="prox" style="margin-bottom:0"></p></section>
   </div>
   <section id="rec"></section>
+  <section class="card" style="margin:30px 0"><h2 style="font-size:20px">Cópia de segurança</h2><p style="margin:8px 0 14px" id="bk"></p><button id="b-bk">Guardar ou abrir uma cópia</button></section>
 </main>
 <script type="module">
 import { db, persistStorage } from './js/db.js';
 import { $, el, icon, store, day, offline } from './js/ui.js';
 import { AULAS, dicaDoDia, desafio } from './js/aulas.js';
+import { backupMenu } from './js/backup.js';
 import { Character, DEFAULT_CONFIG, NEUTRAL } from './js/character.js';
 $('#dica').textContent = dicaDoDia();
 $('#apps').append(...[['arte.html', 'brush', 'Arte', 'Desenho com camadas e animação quadro a quadro'], ['kemono.html', 'film', 'Anime', 'Produza seu anime, da ideia ao vídeo'], ['aprender.html', 'book', 'Aprender', 'Aulas animadas com treino guiado'], ['rig.html', 'mesh', 'Rig', 'Malhas, deformadores, expressões e física, como no Live2D'], ['estudio.html', 'face', 'Estúdio VTuber', 'Sua personagem se mexe com você']].map(([h, i, t, d]) => el('a', { className: 'btn app', href: h }, icon(i), t, el('small', {}, d))));
@@ -49,6 +51,7 @@ addEventListener('pointermove', (e) => { const r = c.getBoundingClientRect(), l 
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches; let blink = 2;
 (function loop(t) { const dt = Math.min(0.05, (t - last) / 1000 || 0.016); last = t; blink -= dt; if (blink < -0.18) blink = 2 + Math.random() * 3; const o = blink < 0 ? Math.abs(blink + 0.09) / 0.09 : 1; wink = Math.max(0, wink - dt); const k = 1 - Math.exp(-dt * 6); p.yaw += (look[0] * 24 - p.yaw) * k; p.pitch += (-look[1] * 16 - p.pitch) * k; p.roll = Math.sin(t / 1400) * 3; p.gazeX = p.yaw / 24; p.gazeY = p.pitch / 16; p.eyeL = p.eyeR = o; p.emotion = wink ? 'feliz' : null; p.emo = wink ? 1 : 0; ch.update(dt, p); g.setTransform(1, 0, 0, 1, 0, 0); g.clearRect(0, 0, 600, 600); g.scale(0.66, 0.66); g.translate(-46, -110); ch.draw(g); if (!still) requestAnimationFrame(loop); })(last);
 (async () => { const l = (await db.all('works')).filter((w) => !w.cut).sort((a, b) => b.updated - a.updated).slice(0, 6); if (l.length) $('#rec').append(el('h2', { className: 't' }, 'Continuar de onde parou'), el('div', { className: 'works' }, l.map((w) => el('div', { className: 'work' }, el('a', { className: 'btn', href: `arte.html?id=${w.id}&de=inicio` }, el('img', { className: 'pic', src: w.thumb || 'icons/icon-192.png', alt: '' }), el('span', { className: 'cap' }, w.name)))))); })().catch(console.error);
+{ const t = store.get('backup', 0), d = Math.floor((Date.now() - t) / 864e5); $('#bk').textContent = !t ? 'Seus trabalhos ficam só neste aparelho. Guarde uma cópia num arquivo para não perder nada.' : d < 1 ? 'Última cópia: hoje.' : `Última cópia: há ${d} ${d > 1 ? 'dias' : 'dia'}.`; $('#b-bk').onclick = () => backupMenu(() => location.reload()); }
 persistStorage(); offline();
 </script>
 </body>

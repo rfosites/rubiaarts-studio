@@ -181,7 +181,7 @@ function nextPose(dt) {
     const look = settings.followTouch && touch;
     t = { yaw: look ? touch.x * 26 : Math.sin(clock * 0.6) * 5, pitch: look ? -touch.y * 20 : Math.sin(clock * 0.43) * 3, roll: look ? touch.x * 4 : Math.sin(clock * 0.5) * 3, x: 0, y: 0, eyeL: open, eyeR: open, mouth: 0, smile: 0.35, browL: 0, browR: 0, gazeX: look ? touch.x : 0, gazeY: look ? -touch.y : 0, tongue: 0 };
   }
-  const voice = settings.voiceMouth ? mic.voiceLevel(settings.voiceSens) : 0;
+  const voice = settings.voiceMouth && !avatar?.lips ? mic.voiceLevel(settings.voiceSens) : 0; show.voice = settings.voiceMouth && avatar?.lips ? mic.voiceReader() : null; show.sens = settings.voiceSens;
   const slow = 1 - Math.exp(-dt * (live ? 24 : 7)), fast = 1 - Math.exp(-dt * 45);
   for (const k of ['yaw', 'pitch', 'roll', 'x', 'y', 'smile', 'browL', 'browR', 'gazeX', 'gazeY']) show[k] += (t[k] - show[k]) * slow;
   show.eyeL += (t.eyeL - show.eyeL) * fast; show.eyeR += (t.eyeR - show.eyeR) * fast;

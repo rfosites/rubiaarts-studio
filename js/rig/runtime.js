@@ -17,23 +17,7 @@ export const SOURCES = {
   cheek: ['Bochechas', (p) => p.cheek || 0], tongue: ['Língua', (p) => p.tongue || 0],
 };
 
-// ---------- voz: volume e vogal aproximada ----------
-// Lê um AnalyserNode (microfone ou arquivo). A vogal sai de onde está a energia nas faixas
-// das formantes F1 e F2: é uma estimativa, boa para a boca, não um reconhecimento de fala.
-export class VoiceReader {
-  constructor(analyser) { this.an = analyser; analyser.fftSize = 2048; analyser.smoothingTimeConstant = 0.2; this.td = new Float32Array(analyser.fftSize); this.fd = new Float32Array(analyser.frequencyBinCount); this.level = 0; this.vowel = 'N'; this.f = [0, 0]; }
-  read(gate = 0.02, gain = 1) {
-    this.an.getFloatTimeDomainData(this.td); let s = 0; for (const v of this.td) s += v * v;
-    const rms = Math.sqrt(s / this.td.length), target = clamp((rms - gate) * 9 * gain, 0, 1);
-    this.level += (target - this.level) * (target > this.level ? 0.6 : 0.25);
-    if (this.level < 0.08) { this.vowel = 'N'; return this; }
-    this.an.getFloatFrequencyData(this.fd); const hz = this.an.context.sampleRate / this.an.fftSize;
-    const cen = (a, b) => { let w = 0, x = 0; for (let i = Math.floor(a / hz); i <= b / hz; i++) { const e = 10 ** (this.fd[i] / 20); w += e; x += e * i * hz; } return w ? x / w : 0; };
-    const f1 = cen(250, 1000), f2 = cen(900, 2800); this.f = [f1, f2];
-    this.vowel = f1 > 640 ? 'A' : f2 > 1750 ? (f1 < 450 ? 'I' : 'E') : f1 < 450 ? 'U' : 'O';
-    return this;
-  }
-}
+export { VoiceReader } from './voz.js';
 
 export class RigRuntime {
   constructor(model) {
@@ -75,7 +59,7 @@ export class RigRuntime {
       }
     }
     // voz
-    if (inp.voice) this.lipsync(v, inp.voice, dt);
+    if (inp.voice || this.demo) this.lipsync(v, inp.voice, dt, inp.sens ?? 1);
     // expressões e física
     const keep = {}; for (const p of m.params) if (p.prio === 'tracking' && pose) keep[p.id] = v[p.id]; else if (p.prio === 'manual' && inp.base && p.id in inp.base) keep[p.id] = inp.base[p.id];
     this.expr.update(m, dt); this.expr.apply(m, params, v, { live: inp.live ?? !!pose, k: m.present?.exprK ?? 1 }); Object.assign(v, keep); // prioridades por parâmetro
@@ -83,18 +67,19 @@ export class RigRuntime {
     this.values = v; return this.evaluate(v);
   }
   ease(v, id, to, dt, sp) { const s = this.smoothed['~' + id] ?? to; this.smoothed['~' + id] = s + (to - s) * (1 - Math.exp(-dt * sp)); if (this.ev.paramById.has(id)) v[id] = this.smoothed['~' + id]; }
-  lipsync(v, voice, dt) {
-    const L = this.model.lipsync, r = voice.read(L.gate ?? 0.02, L.gain ?? 1), now = performance.now();
+  // demo: { s: vogal, until } mostra a forma de uma vogal sem precisar de som.
+  lipsync(v, voice, dt, sens = 1) {
+    const L = this.model.lipsync, now = performance.now(); if (this.demo && now > this.demo.until) this.demo = null; if (!voice && !this.demo) return; const r = this.demo ? { level: 1, vowel: this.demo.s } : voice.read(L.gate ?? 0.02, (L.gain ?? 1) * sens, L.cal);
     this.voiceQ.push([now, r.level, r.vowel]); while (this.voiceQ.length > 1 && this.voiceQ[1][0] <= now - (L.delay || 0)) this.voiceQ.shift();
     const [, level, vowel] = this.voiceQ[0], vis = L.vis || {}, k = 1 - Math.exp(-dt * (6 + (1 - (L.smooth ?? 0.5)) * 40));
     let open = level, form = null; if (L.mode === 'vowel' && vis[vowel]) { open = level * vis[vowel].open; form = vis[vowel].form; }
     this.mouth.open += (open - this.mouth.open) * k;
-    if (form !== null) this.mouth.form += (form - this.mouth.form) * k * level;
+    if (form !== null && level > 0.05) this.mouth.form += (form - this.mouth.form) * k;
     for (const s of 'AIUEO') { const t = L.mode === 'vowel' && s === vowel ? level : 0; this.mouth.v[s] = (this.mouth.v[s] || 0) + (t - (this.mouth.v[s] || 0)) * k; }
     const P = this.ev.paramById;
     if (P.has('ParamMouthOpenY')) v.ParamMouthOpenY = Math.max(v.ParamMouthOpenY, this.mouth.open);
     if (P.has('ParamJawOpen')) v.ParamJawOpen = Math.max(v.ParamJawOpen, this.mouth.open * 0.8);
-    if (L.mode === 'vowel') { if (P.has('ParamMouthForm')) v.ParamMouthForm = clamp(v.ParamMouthForm + this.mouth.form * this.mouth.open, -1, 1); for (const s of 'AIUEO') if (P.has('Param' + s)) v['Param' + s] = Math.max(v['Param' + s], this.mouth.v[s]); }
+    if (L.mode === 'vowel') { if (P.has('ParamMouthForm')) v.ParamMouthForm = clamp(v.ParamMouthForm + this.mouth.form * Math.min(1, this.mouth.open * 2.5), -1, 1); for (const s of 'AIUEO') if (P.has('Param' + s)) v['Param' + s] = Math.max(v['Param' + s], this.mouth.v[s]); }
   }
 }
 
@@ -103,7 +88,7 @@ const EMO = { feliz: ['Feliz', 'Muito feliz'], amor: ['Apaixonado'], surpresa: [
 
 // Mesma "cara" do Live2DAvatar, para o Estúdio VTuber usar sem saber a diferença.
 export class RigAvatar {
-  constructor(rec) { this.rec = rec; this.motions = []; }
+  constructor(rec) { this.rec = rec; this.motions = []; this.lips = true; } // lips: ela mesma lê a voz, com as formas por vogal
   async load() {
     this.canvas = document.createElement('canvas'); this.gl = new RigRenderer(this.canvas); this.rt = new RigRuntime(this.rec);
     const tex = await loadTextures(this.rec); if (!tex.size) throw new Error('As imagens deste modelo não estão no tablet.');
@@ -134,7 +119,7 @@ export class RigAvatar {
       this.emo = pose.emotion; const e = this.emo && EMO[this.emo]?.map((n) => this.rec.expressions.find((x) => x.name === n)).find(Boolean);
       if (e) this.rt.expr.on(e, { hold: 1.6 });
     }
-    this.list = this.rt.frame(dt, { pose: { ...pose, present: true }, live: !!pose.cam });
+    this.list = this.rt.frame(dt, { pose: { ...pose, present: true }, live: !!pose.cam, voice: pose.voice, sens: pose.sens });
   }
   draw(ctx, w, h, t) {
     this.gl.resize(w, h); const m = this.rec, k = Math.min(h / m.h, w / m.w) * 0.95 * t.scale;
